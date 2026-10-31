@@ -1,0 +1,7 @@
+{
+  "id": "macos-electron",
+  "plugin": "macos-electron",
+  "settings": {
+    "test_timeout_seconds": 120
+  }
+}

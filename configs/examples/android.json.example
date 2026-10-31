@@ -1,0 +1,8 @@
+{
+  "id": "android",
+  "plugin": "android",
+  "settings": {
+    "appium_server_url": "http://127.0.0.1:4723",
+    "app_package": "com.example.app"
+  }
+}

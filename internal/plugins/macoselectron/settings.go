@@ -1,0 +1,52 @@
+package macoselectron
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+)
+
+const (
+	defaultTestTimeoutSeconds = 120
+	maxTestTimeoutSeconds     = 600
+)
+
+type Settings struct {
+	TestTimeoutSeconds int
+}
+
+func parseSettings(raw json.RawMessage) (Settings, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return Settings{}, fmt.Errorf("settings must be a JSON object")
+	}
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil || fields == nil {
+		return Settings{}, fmt.Errorf("settings must be a JSON object")
+	}
+
+	var decoded struct {
+		TestTimeoutSeconds *int `json:"test_timeout_seconds"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decoded); err != nil {
+		return Settings{}, fmt.Errorf("decode settings: %w", err)
+	}
+
+	timeout := defaultTestTimeoutSeconds
+	if value, exists := fields["test_timeout_seconds"]; exists {
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) || decoded.TestTimeoutSeconds == nil {
+			return Settings{}, fmt.Errorf("test_timeout_seconds must be a positive integer")
+		}
+		timeout = *decoded.TestTimeoutSeconds
+	}
+	if timeout <= 0 || timeout > maxTestTimeoutSeconds {
+		return Settings{}, fmt.Errorf(
+			"test_timeout_seconds must be between 1 and %d",
+			maxTestTimeoutSeconds,
+		)
+	}
+	return Settings{TestTimeoutSeconds: timeout}, nil
+}

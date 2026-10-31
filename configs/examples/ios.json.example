@@ -1,0 +1,8 @@
+{
+  "id": "ios",
+  "plugin": "ios",
+  "settings": {
+    "appium_server_url": "http://127.0.0.1:4723",
+    "bundle_id": "com.example.app"
+  }
+}
