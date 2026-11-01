@@ -9,10 +9,10 @@ import (
 
 // zipMember 描述要写入测试 zip 的一个成员。
 type zipMember struct {
-	name     string
-	content  string
-	symlink  string // 非空则写成符号链接，content 被忽略
-	dir      bool
+	name    string
+	content string
+	symlink string // 非空则写成符号链接，content 被忽略
+	dir     bool
 }
 
 func buildZip(t *testing.T, members []zipMember) string {

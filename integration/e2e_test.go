@@ -1,11 +1,13 @@
 package integration_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"image"
+	"image/color"
 	_ "image/png"
 	"io"
 	"net/http/httptest"
@@ -29,7 +31,11 @@ import (
 	"github.com/xt-line/polyforge-kit/test-platform/e2e-platform/internal/testtarget"
 )
 
-const targetID = "macos-electron"
+const (
+	targetID                 = "macos-electron"
+	environmentSentinelName  = "POLYFORGE_E2E_SENTINEL_SECRET"
+	environmentSentinelValue = "sentinel-must-not-reach-child-or-persist"
+)
 
 type startResult struct {
 	JobID     string    `json:"job_id"`
@@ -68,22 +74,22 @@ type assertion struct {
 }
 
 type report struct {
-	Version        int           `json:"version"`
-	JobID          string        `json:"job_id"`
-	TargetID       string        `json:"target_id"`
-	PluginID       string        `json:"plugin_id"`
-	State          string        `json:"state"`
-	Artifact       struct {
+	Version  int    `json:"version"`
+	JobID    string `json:"job_id"`
+	TargetID string `json:"target_id"`
+	PluginID string `json:"plugin_id"`
+	State    string `json:"state"`
+	Artifact struct {
 		SHA256    string `json:"sha256"`
 		SizeBytes int64  `json:"size_bytes"`
 	} `json:"artifact"`
-	StartedAt      time.Time   `json:"started_at"`
-	FinishedAt     *time.Time  `json:"finished_at"`
-	DurationMS     int64       `json:"duration_ms"`
+	StartedAt      time.Time     `json:"started_at"`
+	FinishedAt     *time.Time    `json:"finished_at"`
+	DurationMS     int64         `json:"duration_ms"`
 	Summary        reportSummary `json:"summary"`
-	Assertions     []assertion `json:"assertions"`
-	ScreenshotPath string      `json:"screenshot_path"`
-	Error          *jobError   `json:"error"`
+	Assertions     []assertion   `json:"assertions"`
+	ScreenshotPath string        `json:"screenshot_path"`
+	Error          *jobError     `json:"error"`
 }
 
 type reportOutput struct {
@@ -111,6 +117,7 @@ func TestMCPMacOSElectronE2E(t *testing.T) {
 	}
 
 	dataDir := e2eDataDir(t)
+	t.Setenv(environmentSentinelName, environmentSentinelValue)
 	registry := testtarget.NewRegistry()
 	if err := registry.Register(plugin); err != nil {
 		t.Fatalf("register plugin: %v", err)
@@ -197,6 +204,7 @@ func TestMCPMacOSElectronE2E(t *testing.T) {
 		"job_id": started.JobID,
 	})
 	verifyReport(t, output, artifactSHA)
+	assertEnvironmentSentinelNotPersisted(t, dataDir, started.JobID)
 
 	t.Logf("MCP macOS Electron E2E: job=%s sha256=%s passed=%d failed=%d screenshot=%s report=%s",
 		started.JobID,
@@ -206,6 +214,27 @@ func TestMCPMacOSElectronE2E(t *testing.T) {
 		output.Report.ScreenshotPath,
 		output.ReportPath,
 	)
+}
+
+func assertEnvironmentSentinelNotPersisted(t *testing.T, dataDir, jobID string) {
+	t.Helper()
+	jobDir := filepath.Join(dataDir, "jobs", jobID)
+	for _, relativePath := range []string{
+		"job.json",
+		"report.json",
+		"test.log",
+		filepath.Join("runner", "request.json"),
+		filepath.Join("runner", "result.json"),
+	} {
+		path := filepath.Join(jobDir, relativePath)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read sentinel scan target %s: %v", path, err)
+		}
+		if strings.Contains(string(data), environmentSentinelValue) {
+			t.Fatalf("test environment sentinel leaked into %s", path)
+		}
+	}
 }
 
 func verifyReport(t *testing.T, output reportOutput, expectedSHA string) {
@@ -238,22 +267,47 @@ func verifyReport(t *testing.T, output reportOutput, expectedSHA string) {
 	if !filepath.IsAbs(output.ReportPath) || filepath.Base(output.ReportPath) != "report.json" {
 		t.Fatalf("unexpected report path: %s", output.ReportPath)
 	}
-	// 截图存在、非空、是可解码的真实 PNG（不是占位空文件）。
+	// 截图必须可解码，且不是只有单一颜色的空白画面。
 	if !filepath.IsAbs(r.ScreenshotPath) {
 		t.Fatalf("screenshot path is not absolute: %s", r.ScreenshotPath)
 	}
-	file, err := os.Open(r.ScreenshotPath)
+	data, err := os.ReadFile(r.ScreenshotPath)
 	if err != nil {
-		t.Fatalf("open screenshot: %v", err)
+		t.Fatalf("read screenshot: %v", err)
 	}
-	defer file.Close()
-	config, format, err := image.DecodeConfig(file)
+	decoded, format, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		t.Fatalf("screenshot is not a decodable image: %v", err)
 	}
-	if format != "png" || config.Width <= 0 || config.Height <= 0 {
-		t.Fatalf("screenshot is not a real PNG with positive dimensions: format=%s %dx%d", format, config.Width, config.Height)
+	bounds := decoded.Bounds()
+	if format != "png" || bounds.Dx() <= 0 || bounds.Dy() <= 0 {
+		t.Fatalf("screenshot is not a real PNG with positive dimensions: format=%s %dx%d", format, bounds.Dx(), bounds.Dy())
 	}
+	if !hasPixelVariation(decoded) {
+		t.Fatalf("screenshot contains only one sampled color: %s", r.ScreenshotPath)
+	}
+}
+
+func hasPixelVariation(decoded image.Image) bool {
+	bounds := decoded.Bounds()
+	stepX := max(1, bounds.Dx()/32)
+	stepY := max(1, bounds.Dy()/32)
+	var first color.RGBA
+	hasFirst := false
+	for y := bounds.Min.Y; y < bounds.Max.Y; y += stepY {
+		for x := bounds.Min.X; x < bounds.Max.X; x += stepX {
+			pixel := color.RGBAModel.Convert(decoded.At(x, y)).(color.RGBA)
+			if !hasFirst {
+				first = pixel
+				hasFirst = true
+				continue
+			}
+			if pixel != first {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func assertToolCatalog(t *testing.T, ctx context.Context, session *mcp.ClientSession) {

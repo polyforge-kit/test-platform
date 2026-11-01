@@ -2,12 +2,9 @@
 
 ## Revision Status
 
-- v1.0, 2026-10-31: proposed MVP. Awaiting total architecture review before
-  implementation.
-
-This document is not an implementation baseline until the total architecture
-approves the Playwright selection, the local artifact seam, and the exact npm
-dependency.
+- v1.0, 2026-11-01: total architecture approved the Playwright selection, local
+  artifact seam, and exact npm dependency. Implementation and verification are
+  complete for the MVP support boundary described below.
 
 ## Overview
 

@@ -22,12 +22,12 @@ func newStore(t *testing.T) *Store {
 func sampleReport(id string) testtarget.Report {
 	finished := time.Now().UTC()
 	return testtarget.Report{
-		Version:  1,
-		JobID:    id,
-		TargetID: "macos-electron",
-		PluginID: "macos-electron",
-		State:    testtarget.StateSucceeded,
-		Artifact: testtarget.ReportArtifact{SHA256: "abc", SizeBytes: 10},
+		Version:    1,
+		JobID:      id,
+		TargetID:   "macos-electron",
+		PluginID:   "macos-electron",
+		State:      testtarget.StateSucceeded,
+		Artifact:   testtarget.ReportArtifact{SHA256: "abc", SizeBytes: 10},
 		StartedAt:  finished.Add(-time.Second),
 		FinishedAt: &finished,
 		DurationMS: 1000,

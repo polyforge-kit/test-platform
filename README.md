@@ -26,6 +26,16 @@ GitLab -> CI -> cd-platform/build-service -> e2e-platform -> release
 - 未验证/未实现：iOS / Android / Web、Docker、多并发、cd-platform 自动联动、
   远程不可信产物、鉴权、发布。
 
+### 一期支持矩阵
+
+| 能力 | 状态 | 验证边界 |
+|---|---|---|
+| `macos-electron` | 支持 | build-service 的 `PolyforgeElectronSample.app` 单 app zip |
+| 自定义 Electron 应用 | 待接入 | 当前 runner 的窗口标题、主标题和操作断言为样例固定值 |
+| iOS / Android / Web | 未实现 | 只有配置形状示例，没有可执行 plugin |
+| cd-platform 自动取产物 | 未实现 | MVP 只接收本机绝对路径 + SHA-256 |
+| Docker / 多节点 / 多并发 | 未实现 | 当前为单机单并发 job |
+
 ## 依赖
 
 | 依赖 | 版本 | 说明 |

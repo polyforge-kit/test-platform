@@ -11,8 +11,8 @@ type stubPlugin struct {
 	id string
 }
 
-func (p stubPlugin) ID() string                            { return p.id }
-func (p stubPlugin) Validate(json.RawMessage) error        { return nil }
+func (p stubPlugin) ID() string                     { return p.id }
+func (p stubPlugin) Validate(json.RawMessage) error { return nil }
 func (p stubPlugin) Run(context.Context, Request) (Result, error) {
 	return Result{}, nil
 }
