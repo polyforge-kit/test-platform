@@ -142,3 +142,13 @@ Design v1.0 已经总架构审核通过，以下为已实施并验收的 MVP 任
   - 如实区分“真实 Electron 本地 e2e 已验证”和“iOS/Android/Web、Docker、
     cd-platform 自动联动未验证”
   - _Requirements: 1.1-1.8, 9.1-9.9, 10.1-10.8, 12.1-12.10_
+
+- [x] 14. 默认 hidden 渲染与 visible 回归
+  - runner request 增加可选 boolean `hidden`，缺省按宿主平台决定
+  - macOS 默认向 Electron 传 `E2E_HIDDEN=1`
+  - hidden 模式隐藏 Dock 和已有/新增 `BrowserWindow`，禁止 focus/show/bringToFront
+  - hidden 窗口断言改为主标题已挂载，并拒绝可见、聚焦或 focusable 窗口
+  - hidden 交互使用 DOM click，截图使用 `webContents.capturePage()` NativeImage PNG
+  - 显式 `hidden:false` 的 visible 集成测试继续验证可见窗口和真实点击
+  - README 说明应用强制 show 时 external runner 的固有边界
+  - _Requirements: 1.4-1.5, 1.9, 9.10-9.14_

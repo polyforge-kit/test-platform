@@ -16,7 +16,7 @@ GitLab -> CI -> cd-platform/build-service -> e2e-platform -> release
 ## MVP 范围与验证边界
 
 - 唯一真实实现的测试目标是 `macos-electron`：把打包后的 Electron `.app` 真实启动，
-  完成 `启动 -> 首窗口出现 -> 点击主标题 -> 断言标题和文本` 的最小 e2e。
+  默认隐藏渲染，完成 `启动 -> 首窗口挂载 -> 点击主标题 -> 断言标题和文本` 的最小 e2e。
 - `ios`、`android`、`web` 只在 `configs/examples/*.json.example` 保留扩展形状，
   **不注册、不建空壳 plugin**，用它们触发测试会返回 `invalid_target`。
 - 产物接缝是「本地产物文件路径 + SHA-256」。cd-platform 自动获取产物、远程下载、
@@ -35,6 +35,13 @@ GitLab -> CI -> cd-platform/build-service -> e2e-platform -> release
 | iOS / Android / Web | 未实现 | 只有配置形状示例，没有可执行 plugin |
 | cd-platform 自动取产物 | 未实现 | MVP 只接收本机绝对路径 + SHA-256 |
 | Docker / 多节点 / 多并发 | 未实现 | 当前为单机单并发 job |
+
+`hidden` 默认为 `true`（macOS），测试不会主动聚焦窗口或把 Dock 带到前台：runner
+向应用传 `E2E_HIDDEN=1`，隐藏 Dock 和所有 `BrowserWindow`，用 DOM click 驱动页面，
+再用 `webContents.capturePage()` 截图。应用若自行强制 `show()`，外部无法完全阻止；
+被测应用需要配合 `E2E_HIDDEN=1` 或在 E2E 模式下不主动显示窗口。需要观察真实窗口时，
+可在 `configs/macos-electron.json` 的 plugin settings 中显式设置 `"hidden": false`，
+此时保留可见窗口检查和真实点击。
 
 ## 依赖
 
@@ -124,7 +131,7 @@ $E2E_PLATFORM_DATA_DIR/jobs/<job-id>/
   job.json          # job 生命周期记录
   report.json       # 结构化报告（终态写入）
   test.log          # Node runner 的 stdout/stderr
-  screenshot.png    # Playwright 全页截图
+  screenshot.png    # hidden: capturePage；visible: Playwright 全页截图
   input/artifact.bin # staged 后的产物副本（plugin 只能看到它）
   runner/
     request.json    # Go -> Node 的结构化请求
@@ -145,6 +152,9 @@ go test ./internal/architecture -run TestProperty1 -count=1
 
 # 单独跑真实 Electron 本地 e2e（需要 macOS + Node + playwright-core）
 go test ./integration -run TestMCPMacOSElectronE2E -count=1 -v
+
+# 单独跑 visible 模式回归
+go test ./integration -run TestMCPMacOSElectronVisibleModeE2E -count=1 -v
 ```
 
 真实 e2e 不通过就不能声明平台闭环成立。

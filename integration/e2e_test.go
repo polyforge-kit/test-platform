@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	_ "image/png"
@@ -97,9 +98,42 @@ type reportOutput struct {
 	Report     report `json:"report"`
 }
 
-// TestMCPMacOSElectronE2E 跑一条真实的 Electron 端到端：打包样例 .app -> 通过 MCP
-// 触发测试 -> 轮询到终态 -> 读报告，并校验三条断言、截图、SHA-256 和时间字段。
+type electronMode struct {
+	name                string
+	runnerHidden        *bool
+	windowAssertion     string
+	windowMessage       string
+	interactionMessage  string
+	expectedRequestJSON any
+}
+
+// TestMCPMacOSElectronE2E 在 macOS 默认 hidden 模式下跑真实 Electron e2e。
 func TestMCPMacOSElectronE2E(t *testing.T) {
+	runMCPMacOSElectronE2E(t, electronMode{
+		name:               "hidden",
+		windowAssertion:    "window_mounted",
+		windowMessage:      "mounted",
+		interactionMessage: "DOM click",
+	})
+}
+
+// TestMCPMacOSElectronVisibleModeE2E 显式关闭 hidden，守住可见窗口和真实点击语义。
+func TestMCPMacOSElectronVisibleModeE2E(t *testing.T) {
+	hidden := false
+	runMCPMacOSElectronE2E(t, electronMode{
+		name:                "visible",
+		runnerHidden:        &hidden,
+		windowAssertion:     "window_visible",
+		windowMessage:       "visible",
+		interactionMessage:  "real click",
+		expectedRequestJSON: false,
+	})
+}
+
+// runMCPMacOSElectronE2E 跑一条真实的 Electron 端到端：打包样例 .app -> 通过 MCP
+// 触发测试 -> 轮询到终态 -> 读报告，并校验断言、截图、SHA-256 和时间字段。
+func runMCPMacOSElectronE2E(t *testing.T, mode electronMode) {
+	t.Helper()
 	if runtime.GOOS != "darwin" {
 		t.Skip("the MVP macos-electron target requires darwin")
 	}
@@ -116,14 +150,13 @@ func TestMCPMacOSElectronE2E(t *testing.T) {
 		t.Fatalf("macos-electron prerequisites not met: %v", err)
 	}
 
-	dataDir := e2eDataDir(t)
+	dataDir := e2eDataDir(t, mode.name)
 	t.Setenv(environmentSentinelName, environmentSentinelValue)
 	registry := testtarget.NewRegistry()
 	if err := registry.Register(plugin); err != nil {
 		t.Fatalf("register plugin: %v", err)
 	}
-	// 走真实装配路径：从仓库 configs/ 加载 active target catalog。
-	targets, err := app.LoadTargets(filepath.Join(root, "configs"), registry)
+	targets, err := loadTargetsForMode(t, root, registry, mode)
 	if err != nil {
 		t.Fatalf("load targets: %v", err)
 	}
@@ -203,10 +236,12 @@ func TestMCPMacOSElectronE2E(t *testing.T) {
 	output := callTool[reportOutput](t, ctx, session, "test.report", map[string]any{
 		"job_id": started.JobID,
 	})
-	verifyReport(t, output, artifactSHA)
+	verifyReport(t, output, artifactSHA, mode)
+	verifyRunnerRequest(t, dataDir, started.JobID, mode)
 	assertEnvironmentSentinelNotPersisted(t, dataDir, started.JobID)
 
-	t.Logf("MCP macOS Electron E2E: job=%s sha256=%s passed=%d failed=%d screenshot=%s report=%s",
+	t.Logf("MCP macOS Electron E2E mode=%s job=%s sha256=%s passed=%d failed=%d screenshot=%s report=%s",
+		mode.name,
 		started.JobID,
 		output.Report.Artifact.SHA256,
 		output.Report.Summary.Passed,
@@ -214,6 +249,62 @@ func TestMCPMacOSElectronE2E(t *testing.T) {
 		output.Report.ScreenshotPath,
 		output.ReportPath,
 	)
+}
+
+func loadTargetsForMode(
+	t *testing.T,
+	root string,
+	registry *testtarget.Registry,
+	mode electronMode,
+) ([]testtarget.Target, error) {
+	t.Helper()
+	if mode.runnerHidden == nil {
+		// 默认路径必须加载仓库内真实 active target catalog。
+		return app.LoadTargets(filepath.Join(root, "configs"), registry)
+	}
+	configDir := t.TempDir()
+	config := fmt.Sprintf(
+		`{"id":%q,"plugin":%q,"settings":{"test_timeout_seconds":120,"hidden":%t}}`+"\n",
+		targetID,
+		targetID,
+		*mode.runnerHidden,
+	)
+	if err := os.WriteFile(
+		filepath.Join(configDir, "macos-electron.json"),
+		[]byte(config),
+		0o600,
+	); err != nil {
+		t.Fatalf("write %s target config: %v", mode.name, err)
+	}
+	return app.LoadTargets(configDir, registry)
+}
+
+func verifyRunnerRequest(t *testing.T, dataDir, jobID string, mode electronMode) {
+	t.Helper()
+	path := filepath.Join(dataDir, "jobs", jobID, "runner", "request.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read runner request: %v", err)
+	}
+	var request map[string]any
+	if err := json.Unmarshal(data, &request); err != nil {
+		t.Fatalf("decode runner request: %v", err)
+	}
+	hidden, exists := request["hidden"]
+	if mode.expectedRequestJSON == nil {
+		if exists {
+			t.Fatalf("default hidden runner request must omit hidden, got %v", hidden)
+		}
+		return
+	}
+	if !exists || hidden != mode.expectedRequestJSON {
+		t.Fatalf(
+			"runner request hidden = %v (present=%t), want %v",
+			hidden,
+			exists,
+			mode.expectedRequestJSON,
+		)
+	}
 }
 
 func assertEnvironmentSentinelNotPersisted(t *testing.T, dataDir, jobID string) {
@@ -237,7 +328,7 @@ func assertEnvironmentSentinelNotPersisted(t *testing.T, dataDir, jobID string) 
 	}
 }
 
-func verifyReport(t *testing.T, output reportOutput, expectedSHA string) {
+func verifyReport(t *testing.T, output reportOutput, expectedSHA string, mode electronMode) {
 	t.Helper()
 	r := output.Report
 	if r.State != string(testtarget.StateSucceeded) {
@@ -249,17 +340,34 @@ func verifyReport(t *testing.T, output reportOutput, expectedSHA string) {
 	if r.Summary.Passed != 3 || r.Summary.Failed != 0 || r.Summary.Errors != 0 {
 		t.Fatalf("unexpected summary: %+v", r.Summary)
 	}
-	wantAssertions := []string{"heading_clicked", "title_and_text", "window_visible"}
+	wantAssertions := []string{"heading_clicked", "title_and_text", mode.windowAssertion}
 	got := make([]string, 0, len(r.Assertions))
+	messages := make(map[string]string, len(r.Assertions))
 	for _, a := range r.Assertions {
 		if a.Status != "passed" {
 			t.Fatalf("assertion %s not passed: %s", a.Name, a.Message)
 		}
 		got = append(got, a.Name)
+		messages[a.Name] = a.Message
 	}
 	sort.Strings(got)
 	if strings.Join(got, ",") != strings.Join(wantAssertions, ",") {
 		t.Fatalf("assertions = %v, want %v", got, wantAssertions)
+	}
+	if !strings.Contains(messages[mode.windowAssertion], mode.windowMessage) {
+		t.Fatalf(
+			"%s message %q does not contain %q",
+			mode.windowAssertion,
+			messages[mode.windowAssertion],
+			mode.windowMessage,
+		)
+	}
+	if !strings.Contains(messages["heading_clicked"], mode.interactionMessage) {
+		t.Fatalf(
+			"heading_clicked message %q does not contain %q",
+			messages["heading_clicked"],
+			mode.interactionMessage,
+		)
 	}
 	if r.FinishedAt == nil || r.DurationMS <= 0 {
 		t.Fatalf("report missing duration/finished_at: %+v", r)
@@ -540,12 +648,12 @@ func fileSHA256(t *testing.T, path string) string {
 
 // e2eDataDir 默认用临时目录；设 POLYFORGE_KEEP_E2E=1 时用固定目录便于事后检查
 // （例如哨兵 secret 泄漏扫描）。
-func e2eDataDir(t *testing.T) string {
+func e2eDataDir(t *testing.T, mode string) string {
 	t.Helper()
 	if os.Getenv("POLYFORGE_KEEP_E2E") != "1" {
 		return t.TempDir()
 	}
-	dir := "/tmp/polyforge-e2e-platform-e2e"
+	dir := filepath.Join("/tmp", "polyforge-e2e-platform-e2e", mode)
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatalf("clear persistent E2E directory: %v", err)
 	}

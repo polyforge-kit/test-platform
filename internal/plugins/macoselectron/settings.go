@@ -13,6 +13,7 @@ const (
 
 type Settings struct {
 	TestTimeoutSeconds int
+	Hidden             *bool
 }
 
 func parseSettings(raw json.RawMessage) (Settings, error) {
@@ -27,7 +28,8 @@ func parseSettings(raw json.RawMessage) (Settings, error) {
 	}
 
 	var decoded struct {
-		TestTimeoutSeconds *int `json:"test_timeout_seconds"`
+		TestTimeoutSeconds *int  `json:"test_timeout_seconds"`
+		Hidden             *bool `json:"hidden"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(trimmed))
 	decoder.DisallowUnknownFields()
@@ -48,5 +50,10 @@ func parseSettings(raw json.RawMessage) (Settings, error) {
 			maxTestTimeoutSeconds,
 		)
 	}
-	return Settings{TestTimeoutSeconds: timeout}, nil
+	if value, exists := fields["hidden"]; exists {
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) || decoded.Hidden == nil {
+			return Settings{}, fmt.Errorf("hidden must be a boolean")
+		}
+	}
+	return Settings{TestTimeoutSeconds: timeout, Hidden: decoded.Hidden}, nil
 }

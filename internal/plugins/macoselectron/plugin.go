@@ -38,6 +38,7 @@ type runnerRequest struct {
 	ScreenshotPath string `json:"screenshot_path"`
 	WindowTitle    string `json:"window_title"`
 	HeadingText    string `json:"heading_text"`
+	Hidden         *bool  `json:"hidden,omitempty"`
 	LaunchTimeout  int    `json:"launch_timeout_ms"`
 	WindowTimeout  int    `json:"window_timeout_ms"`
 	ActionTimeout  int    `json:"action_timeout_ms"`
@@ -164,6 +165,7 @@ func (p *Plugin) Run(ctx context.Context, req testtarget.Request) (testtarget.Re
 		ScreenshotPath: screenshotPath,
 		WindowTitle:    "Polyforge Electron Sample",
 		HeadingText:    "Polyforge build-service",
+		Hidden:         settings.Hidden,
 		LaunchTimeout:  auxiliaryTimeoutMS,
 		WindowTimeout:  auxiliaryTimeoutMS,
 		ActionTimeout:  min(10_000, auxiliaryTimeoutMS),

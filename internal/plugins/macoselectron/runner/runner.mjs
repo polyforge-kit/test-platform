@@ -13,6 +13,7 @@ const assertions = [];
 let screenshotPath = "";
 let fatalError = "";
 let app;
+let hidden = false;
 
 const record = async (name, action) => {
   const startedAt = performance.now();
@@ -39,6 +40,60 @@ const safeMessage = (error) => {
   return value.replace(/\s+/g, " ").slice(0, 500);
 };
 
+const installHiddenMode = async () => {
+  await app.evaluate(({ app: electronApp, BrowserWindow }) => {
+    electronApp.dock?.hide();
+    const hideWindow = (window) => {
+      window.setFocusable(false);
+      window.hide();
+    };
+    BrowserWindow.getAllWindows().forEach(hideWindow);
+    electronApp.on("browser-window-created", (_event, window) => hideWindow(window));
+  });
+};
+
+const hiddenWindowState = async () => {
+  return app.evaluate(({ BrowserWindow }) => ({
+    e2e_hidden: process.env.E2E_HIDDEN,
+    windows: BrowserWindow.getAllWindows().map((window) => ({
+      visible: window.isVisible(),
+      focused: window.isFocused(),
+      focusable: window.isFocusable(),
+    })),
+  }));
+};
+
+const captureHiddenScreenshot = async () => {
+  const base64 = await app.evaluate(async ({ BrowserWindow }) => {
+    const window = BrowserWindow.getAllWindows()[0];
+    if (!window) {
+      throw new Error("no BrowserWindow is available for screenshot capture");
+    }
+    const image = await window.webContents.capturePage();
+    if (image.isEmpty()) {
+      throw new Error("hidden screenshot capture returned an empty image");
+    }
+    return image.toPNG().toString("base64");
+  });
+  await fs.writeFile(screenshotPath, Buffer.from(base64, "base64"), {
+    mode: 0o600,
+  });
+};
+
+const takeScreenshot = async () => {
+  if (hidden) {
+    if (!app) {
+      return;
+    }
+    await captureHiddenScreenshot();
+    return;
+  }
+  if (!page || page.isClosed()) {
+    return;
+  }
+  await page.screenshot({ path: screenshotPath, fullPage: true });
+};
+
 let page;
 try {
   const rawRequest = await fs.readFile(requestPath, "utf8");
@@ -53,19 +108,50 @@ try {
       throw new Error(`invalid runner request field: ${field}`);
     }
   }
+  hidden = process.platform === "darwin";
+  if (Object.hasOwn(request, "hidden")) {
+    if (typeof request.hidden !== "boolean") {
+      throw new Error("invalid runner request field: hidden");
+    }
+    hidden = request.hidden;
+  }
 
   screenshotPath = path.resolve(request.screenshot_path);
   let heading;
-  await record("window_visible", async () => {
-    app = await electron.launch({
-      executablePath: request.executable_path,
-      timeout: request.launch_timeout_ms,
-    });
+  const launchOptions = {
+    executablePath: request.executable_path,
+    timeout: request.launch_timeout_ms,
+  };
+  if (hidden) {
+    launchOptions.env = { ...process.env, E2E_HIDDEN: "1" };
+  }
+
+  await record(hidden ? "window_mounted" : "window_visible", async () => {
+    app = await electron.launch(launchOptions);
+    if (hidden) {
+      await installHiddenMode();
+    }
     page = await app.firstWindow({ timeout: request.window_timeout_ms });
     await page.waitForLoadState("domcontentloaded", {
       timeout: request.window_timeout_ms,
     });
     heading = page.locator("h1");
+    if (hidden) {
+      await heading.waitFor({ state: "attached", timeout: request.window_timeout_ms });
+      const state = await hiddenWindowState();
+      if (state.e2e_hidden !== "1") {
+        throw new Error(`E2E_HIDDEN was not propagated: got ${JSON.stringify(state.e2e_hidden)}`);
+      }
+      if (state.windows.length === 0) {
+        throw new Error("first window is not mounted");
+      }
+      for (const window of state.windows) {
+        if (window.visible || window.focused || window.focusable) {
+          throw new Error(`hidden window is not background-safe: ${JSON.stringify(window)}`);
+        }
+      }
+      return `first window and heading are mounted; windows=${JSON.stringify(state.windows)}`;
+    }
     await heading.waitFor({ state: "visible", timeout: request.window_timeout_ms });
     return "first window and heading are visible";
   });
@@ -75,11 +161,15 @@ try {
   }
 
   await record("heading_clicked", async () => {
-    await heading.click({ timeout: request.action_timeout_ms });
+    if (hidden) {
+      await heading.evaluate((node) => node.click());
+    } else {
+      await heading.click({ timeout: request.action_timeout_ms });
+    }
     if (!page.isClosed()) {
       await page.waitForTimeout(50);
     }
-    return "heading received a real click";
+    return hidden ? "heading received a DOM click" : "heading received a real click";
   });
 
   await record("title_and_text", async () => {
@@ -94,13 +184,13 @@ try {
     return `title=${JSON.stringify(title)} heading=${JSON.stringify(text.trim())}`;
   });
 
-  await page.screenshot({ path: screenshotPath, fullPage: true });
+  await takeScreenshot();
 } catch (error) {
   fatalError = safeMessage(error);
-  if (page && !page.isClosed()) {
+  if ((hidden && app) || (page && !page.isClosed())) {
     try {
       screenshotPath = path.resolve(screenshotPath || resultPath + ".png");
-      await page.screenshot({ path: screenshotPath, fullPage: true });
+      await takeScreenshot();
     } catch (screenshotError) {
       fatalError += `; screenshot failed: ${safeMessage(screenshotError)}`;
     }

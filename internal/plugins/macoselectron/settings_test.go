@@ -13,15 +13,21 @@ func TestParseSettingsDefault(t *testing.T) {
 	if settings.TestTimeoutSeconds != defaultTestTimeoutSeconds {
 		t.Fatalf("expected default %d, got %d", defaultTestTimeoutSeconds, settings.TestTimeoutSeconds)
 	}
+	if settings.Hidden != nil {
+		t.Fatalf("expected hidden to be unset so the runner can apply the platform default, got %v", *settings.Hidden)
+	}
 }
 
 func TestParseSettingsExplicit(t *testing.T) {
-	settings, err := parseSettings(json.RawMessage(`{"test_timeout_seconds":300}`))
+	settings, err := parseSettings(json.RawMessage(`{"test_timeout_seconds":300,"hidden":false}`))
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
 	if settings.TestTimeoutSeconds != 300 {
 		t.Fatalf("expected 300, got %d", settings.TestTimeoutSeconds)
+	}
+	if settings.Hidden == nil || *settings.Hidden {
+		t.Fatalf("expected hidden=false, got %v", settings.Hidden)
 	}
 }
 
@@ -35,6 +41,8 @@ func TestParseSettingsRejectsInvalid(t *testing.T) {
 		`{"test_timeout_seconds":601}`,
 		`{"test_timeout_seconds":null}`,
 		`{"test_timeout_seconds":"120"}`,
+		`{"hidden":null}`,
+		`{"hidden":"false"}`,
 		`{"unknown":true}`,
 	}
 	for _, raw := range cases {

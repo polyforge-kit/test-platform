@@ -5,6 +5,8 @@
 - v1.0, 2026-11-01: total architecture approved the Playwright selection, local
   artifact seam, and exact npm dependency. Implementation and verification are
   complete for the MVP support boundary described below.
+- v1.1, 2026-11-03: default the macOS Electron runner to hidden rendering so
+  automation does not steal focus; retain explicit visible mode for regression.
 
 ## Overview
 
@@ -20,9 +22,9 @@ MCP test.start
   -> 把 build-service 的 .app zip 复制进 job workspace
   -> 调用 macos-electron Test_Plugin
   -> 解包并定位唯一的 .app
-  -> Node + playwright-core 启动 Electron 可执行文件
-  -> 首窗口出现 -> 点击主标题 -> 断言标题和文本
-  -> 保存截图和 report.json
+  -> Node + playwright-core 以默认 hidden 模式启动 Electron 可执行文件
+  -> 首窗口挂载 -> DOM 点击主标题 -> 断言标题和文本
+  -> webContents.capturePage() 截图并保存 report.json
   -> MCP test.status / test.report 查询
 ```
 
@@ -200,13 +202,17 @@ active 配置：
   "id": "macos-electron",
   "plugin": "macos-electron",
   "settings": {
-    "test_timeout_seconds": 120
+    "test_timeout_seconds": 120,
+    "hidden": true
   }
 }
 ```
 
 配置加载只校验通用字段。`settings` 是不透明数据，由 `Plugin.Validate` 严格解析；
-`macos-electron` 只接受正整数超时，默认 120 秒，上限 600 秒。
+`macos-electron` 接受正整数超时（默认 120 秒，上限 600 秒）和可选 boolean
+`hidden`。Go plugin 在 `hidden` 缺省时省略 runner request 字段，由 Node runner
+按宿主平台取默认值：macOS 为 `true`，其他平台为 `false`。显式配置只用于本地调试
+visible 路径，不暴露到 MCP 入参。
 
 `configs/examples/*.json.example` 只记录未来的 target/plugin/settings 形状，不进入
 active target catalog，不创建对应 Go package。
@@ -377,7 +383,7 @@ $E2E_PLATFORM_DATA_DIR/
   },
   "assertions": [
     {
-      "name": "window_visible",
+      "name": "window_mounted",
       "status": "passed",
       "duration_ms": 420
     },
@@ -444,26 +450,43 @@ node <runner-dir>/runner.mjs <request-json> <result-json>
 
 ### Electron 启动与最小 e2e
 
-runner 使用：
+runner request 增加可选 `hidden: boolean`。字段缺省时，Node runner 使用
+`process.platform === "darwin"` 决定默认值；显式值必须是 boolean。Go plugin 默认
+不写该字段，因此 macOS 验收走 hidden，其他宿主平台不会被 macOS 默认值误导。
+
+hidden 模式使用：
 
 ```js
-const { _electron: electron } = require("playwright-core");
+import { _electron as electron } from "playwright-core";
 
 const app = await electron.launch({
   executablePath: packagedExecutable,
-  env: sanitizedEnvironment,
+  env: { ...process.env, E2E_HIDDEN: "1" },
   timeout: launchTimeoutMs
+});
+
+await app.evaluate(({ app, BrowserWindow }) => {
+  app.dock?.hide();
+  const hideWindow = (window) => {
+    window.setFocusable(false);
+    window.hide();
+  };
+  BrowserWindow.getAllWindows().forEach(hideWindow);
+  app.on("browser-window-created", (_event, window) => hideWindow(window));
 });
 
 const page = await app.firstWindow({ timeout: windowTimeoutMs });
 await page.waitForLoadState("domcontentloaded");
 const heading = page.locator("h1");
-await heading.waitFor({ state: "visible", timeout: windowTimeoutMs });
-await heading.click();
+await heading.waitFor({ state: "attached", timeout: windowTimeoutMs });
+await heading.evaluate((node) => node.click());
 
 const title = await page.title();
 const text = await heading.textContent();
-await page.screenshot({ path: screenshotPath, fullPage: true });
+const png = await app.evaluate(async ({ BrowserWindow }) => {
+  const image = await BrowserWindow.getAllWindows()[0].webContents.capturePage();
+  return image.toPNG().toString("base64");
+});
 await app.close();
 ```
 
@@ -472,15 +495,26 @@ await app.close();
 吞掉 Playwright 启动参数。Playwright 负责启动 packaged Electron、取得首窗口和注入
 页面控制。
 
-最小断言固定为：
+hidden 模式的窗口断言检查所有 `BrowserWindow` 的 `isVisible()`、`isFocused()` 和
+`isFocusable()` 均为 false，并检查 `E2E_HIDDEN=1` 已传到 Electron 主进程。截图取
+NativeImage 的 PNG base64 后写入 job workspace，不调用 `page.screenshot()`，也不
+要求窗口进入前台。hidden 路径禁止主动调用 `focus()`、`show()` 或 `bringToFront()`。
 
-1. `window_visible`：首窗口出现且主标题可见。
-2. `heading_clicked`：主标题完成一次真实点击且页面仍可访问。
+最小断言按模式固定为：
+
+1. hidden 为 `window_mounted`：首窗口和主标题已挂载，窗口不可见、不可聚焦。
+   visible 为 `window_visible`：首窗口出现且主标题可见。
+2. `heading_clicked`：hidden 用 DOM click 避免焦点行为；visible 保留真实点击。
 3. `title_and_text`：窗口标题为 `Polyforge Electron Sample`，主标题文本为
    `Polyforge build-service`。
 
 这些断言与 build-service 当前样例产物一致。e2e 验证的是启动、窗口、页面交互和断言
 链路，不把样例业务复杂度伪装成产品覆盖。
+
+hidden 的硬限制：如果被测应用自己强制调用 `show()` 或把窗口重新设为 focusable，
+外部 runner 无法可靠阻止。应用必须配合 `E2E_HIDDEN=1` 或 E2E 模式下不主动显示。
+runner 的职责是在 Playwright 能控制的 Electron 主进程侧隐藏 Dock 和所有窗口，并在
+断言时拒绝任何可见、聚焦或 focusable 的窗口。
 
 ### 超时、日志和环境
 
@@ -665,12 +699,13 @@ internal/testtarget
 `fixtures/sample-electron-app/dist/mac-arm64/PolyforgeElectronSample.app` 生成或读取
 `.app` zip，然后：
 
-1. 用真实 MCP client 调 `test.start`。
-2. 轮询 `test.status` 到终态。
-3. 调 `test.report`。
-4. 校验首窗口、点击、标题和文本断言全部通过。
-5. 校验报告 SHA-256、截图和 job 时间字段。
-6. 读取截图尺寸，确认不是空白占位文件。
+1. 默认 hidden 路径用真实 MCP client 调 `test.start`。
+2. 轮询 `test.status` 到终态并调 `test.report`。
+3. 校验 `window_mounted`、DOM click、标题和文本断言全部通过。
+4. 校验三个窗口状态均为不可见、不可聚焦，且 `E2E_HIDDEN=1` 已传递。
+5. 校验 hidden 截图由 NativeImage 生成，可解码且不是空白占位文件。
+6. visible 回归显式传 `hidden:false`，校验 `window_visible` 和真实点击仍通过。
+7. 两条路径都校验报告 SHA-256、截图和 job 时间字段。
 
 验收命令：
 
@@ -678,6 +713,7 @@ internal/testtarget
 go test ./...
 go test ./internal/architecture -run TestProperty1 -count=1
 go test ./integration -run TestMCPMacOSElectronE2E -count=1 -v
+go test ./integration -run TestMCPMacOSElectronVisibleModeE2E -count=1 -v
 ```
 
 真实测试不通过就不能声明平台闭环成立。
@@ -691,7 +727,7 @@ go test ./integration -run TestMCPMacOSElectronE2E -count=1 -v
 | `github.com/pgregory.net/rapid` | `v1.3.0` | 已定 | PBT |
 | Node.js | `>=20`，验收机 `v24.19.0` | 已安装 | Playwright runner |
 | npm | 验收机 `11.17.0` | 已安装 | 安装锁定 npm 依赖 |
-| `playwright-core` | `1.64.1` | 待总架构批准 | Electron 启动和页面驱动 |
+| `playwright-core` | `1.64.1` | 已批准并安装 | Electron 启动和页面驱动 |
 
 `playwright-core@1.64.1` 是 Apache-2.0，要求 Node `>=20`，npm metadata 中没有额外
 dependencies。安装方式是在

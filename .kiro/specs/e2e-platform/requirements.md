@@ -51,13 +51,15 @@ plugin。
 2. THE E2E_Platform SHALL 校验并保存输入产物，再调用目标配置声明的 Test_Plugin。
 3. THE `macos-electron` Test_Plugin SHALL 从产物中的 `.app` bundle 启动真实应用，
    不直接启动源码模式。
-4. THE 最小 e2e SHALL 验证首窗口出现、页面主标题可见、点击主标题，并断言窗口标题
-   和页面文本仍符合预期。
+4. THE 最小 e2e SHALL 验证首窗口已挂载、点击主标题，并断言窗口标题和页面文本仍
+   符合预期；visible 模式 SHALL 额外验证首窗口和主标题真实可见。
 5. THE Test_Plugin SHALL 在测试结束时关闭 Electron 应用，并在条件允许时保存截图。
 6. THE E2E_Platform SHALL 持久化 job 状态和结构化报告。
 7. THE MVP SHALL 只注册 `macos-electron` 一个 Test_Target。
 8. THE MVP SHALL NOT 实现 iOS、Android、Web 的真实 plugin，不实现 Docker、多并发、
    分布式节点、cd-platform 自动触发、发布回调或跨机产物下载。
+9. THE `macos-electron` plugin SHALL 默认使用 hidden 模式，不主动聚焦应用窗口；
+   hidden 截图 SHALL 来自 `webContents.capturePage()`，不依赖前台窗口截图。
 
 ### Requirement 2: 平台核与 Test_Plugin 严格分离
 
@@ -238,6 +240,16 @@ plugin。
    `@playwright/test`。
 9. THE Playwright 依赖和 Node 版本前置条件 SHALL 在启动时检查；缺失时返回
    `prerequisite_missing`。
+10. THE runner request SHALL 支持可选的 boolean `hidden`；未提供时 macOS 默认
+    `true`，其他平台默认 `false`。
+11. WHILE hidden 为 `true`，THE runner SHALL 向应用传 `E2E_HIDDEN=1`，调用
+    `app.dock.hide()`，并隐藏且禁止聚焦所有 `BrowserWindow`；禁止主动调用
+    `focus()`、`show()` 或 `bringToFront()`。
+12. WHILE hidden 为 `true`，THE 首窗口断言 SHALL 验证窗口和主标题已挂载且窗口
+    不可见、不可聚焦，不得要求主标题可见。
+13. WHILE hidden 为 `false`，THE runner SHALL 保留窗口/主标题可见断言和真实点击。
+14. THE 文档 SHALL 明确 hidden 模式无法阻止被测应用自行强制显示窗口，应用需配合
+    `E2E_HIDDEN=1` 或在 E2E 模式下不主动显示。
 
 ### Requirement 10: 安全、错误边界与可信输入
 
