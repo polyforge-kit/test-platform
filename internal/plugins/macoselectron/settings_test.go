@@ -16,10 +16,13 @@ func TestParseSettingsDefault(t *testing.T) {
 	if settings.Hidden != nil {
 		t.Fatalf("expected hidden to be unset so the runner can apply the platform default, got %v", *settings.Hidden)
 	}
+	if settings.CaptureScreenshot {
+		t.Fatal("capture_screenshot must default to false")
+	}
 }
 
 func TestParseSettingsExplicit(t *testing.T) {
-	settings, err := parseSettings(json.RawMessage(`{"test_timeout_seconds":300,"hidden":false}`))
+	settings, err := parseSettings(json.RawMessage(`{"test_timeout_seconds":300,"hidden":false,"capture_screenshot":true}`))
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
@@ -28,6 +31,9 @@ func TestParseSettingsExplicit(t *testing.T) {
 	}
 	if settings.Hidden == nil || *settings.Hidden {
 		t.Fatalf("expected hidden=false, got %v", settings.Hidden)
+	}
+	if !settings.CaptureScreenshot {
+		t.Fatal("expected capture_screenshot=true")
 	}
 }
 
@@ -43,6 +49,8 @@ func TestParseSettingsRejectsInvalid(t *testing.T) {
 		`{"test_timeout_seconds":"120"}`,
 		`{"hidden":null}`,
 		`{"hidden":"false"}`,
+		`{"capture_screenshot":null}`,
+		`{"capture_screenshot":"false"}`,
 		`{"unknown":true}`,
 	}
 	for _, raw := range cases {

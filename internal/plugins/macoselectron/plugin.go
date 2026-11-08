@@ -34,14 +34,15 @@ type Plugin struct {
 }
 
 type runnerRequest struct {
-	ExecutablePath string `json:"executable_path"`
-	ScreenshotPath string `json:"screenshot_path"`
-	WindowTitle    string `json:"window_title"`
-	HeadingText    string `json:"heading_text"`
-	Hidden         *bool  `json:"hidden,omitempty"`
-	LaunchTimeout  int    `json:"launch_timeout_ms"`
-	WindowTimeout  int    `json:"window_timeout_ms"`
-	ActionTimeout  int    `json:"action_timeout_ms"`
+	ExecutablePath    string `json:"executable_path"`
+	ScreenshotPath    string `json:"screenshot_path,omitempty"`
+	WindowTitle       string `json:"window_title"`
+	HeadingText       string `json:"heading_text"`
+	Hidden            *bool  `json:"hidden,omitempty"`
+	CaptureScreenshot bool   `json:"capture_screenshot"`
+	LaunchTimeout     int    `json:"launch_timeout_ms"`
+	WindowTimeout     int    `json:"window_timeout_ms"`
+	ActionTimeout     int    `json:"action_timeout_ms"`
 }
 
 type runnerResult struct {
@@ -154,21 +155,25 @@ func (p *Plugin) Run(ctx context.Context, req testtarget.Request) (testtarget.Re
 	}
 	requestPath := filepath.Join(runnerOutputDir, "request.json")
 	resultPath := filepath.Join(runnerOutputDir, "result.json")
-	screenshotPath := filepath.Join(workspace, "screenshot.png")
+	screenshotPath := ""
 	_ = os.Remove(resultPath)
-	_ = os.Remove(screenshotPath)
+	if settings.CaptureScreenshot {
+		screenshotPath = filepath.Join(workspace, "screenshot.png")
+		_ = os.Remove(screenshotPath)
+	}
 
 	timeoutMS := int(timeout.Milliseconds())
 	auxiliaryTimeoutMS := min(30_000, max(1_000, timeoutMS/4))
 	request := runnerRequest{
-		ExecutablePath: executablePath,
-		ScreenshotPath: screenshotPath,
-		WindowTitle:    "Polyforge Electron Sample",
-		HeadingText:    "Polyforge build-service",
-		Hidden:         settings.Hidden,
-		LaunchTimeout:  auxiliaryTimeoutMS,
-		WindowTimeout:  auxiliaryTimeoutMS,
-		ActionTimeout:  min(10_000, auxiliaryTimeoutMS),
+		ExecutablePath:    executablePath,
+		ScreenshotPath:    screenshotPath,
+		WindowTitle:       "Polyforge Electron Sample",
+		HeadingText:       "Polyforge build-service",
+		Hidden:            settings.Hidden,
+		CaptureScreenshot: settings.CaptureScreenshot,
+		LaunchTimeout:     auxiliaryTimeoutMS,
+		WindowTimeout:     auxiliaryTimeoutMS,
+		ActionTimeout:     min(10_000, auxiliaryTimeoutMS),
 	}
 	if err := writeJSONAtomically(requestPath, request); err != nil {
 		return testtarget.Result{}, testFailure("could not write the runner request", err)
@@ -197,8 +202,12 @@ func (p *Plugin) Run(ctx context.Context, req testtarget.Request) (testtarget.Re
 		return testtarget.Result{}, testFailure("Playwright runner returned an invalid result", resultErr)
 	}
 	partial := testtarget.Result{
-		Assertions:     result.Assertions,
-		ScreenshotPath: result.ScreenshotPath,
+		Assertions: result.Assertions,
+	}
+	if settings.CaptureScreenshot {
+		partial.ScreenshotPath = result.ScreenshotPath
+	} else if strings.TrimSpace(result.ScreenshotPath) != "" {
+		return partial, testFailure("Playwright runner returned an unexpected screenshot", nil)
 	}
 	if result.FatalError != "" {
 		return partial, testFailure(result.FatalError, nil)
@@ -212,8 +221,10 @@ func (p *Plugin) Run(ctx context.Context, req testtarget.Request) (testtarget.Re
 	if len(result.Assertions) == 0 {
 		return partial, testFailure("Playwright runner produced no assertions", nil)
 	}
-	if err := validateScreenshot(workspace, result.ScreenshotPath); err != nil {
-		return partial, err
+	if settings.CaptureScreenshot {
+		if err := validateScreenshot(workspace, result.ScreenshotPath); err != nil {
+			return partial, err
+		}
 	}
 	return partial, nil
 }

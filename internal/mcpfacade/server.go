@@ -14,6 +14,7 @@ import (
 
 type TestService interface {
 	Start(ctx context.Context, targetID, artifactPath, artifactSHA256 string) (testtarget.Job, error)
+	List(ctx context.Context, query testtarget.ListQuery) (testtarget.ListResult, error)
 	Status(ctx context.Context, jobID string) (testtarget.StatusResult, error)
 	Report(ctx context.Context, jobID string) (testtarget.Report, string, error)
 }
@@ -32,6 +33,12 @@ type startOutput struct {
 
 type jobInput struct {
 	JobID string `json:"job_id" jsonschema:"test job id returned by test.start"`
+}
+
+type listInput struct {
+	States   *[]string `json:"states,omitempty" jsonschema:"optional non-empty unique job states to include"`
+	TargetID *string   `json:"target_id,omitempty" jsonschema:"optional exact historical test target id"`
+	Limit    *int      `json:"limit,omitempty" jsonschema:"maximum items to return, from 1 through 100; defaults to 20"`
 }
 
 type reportOutput struct {
@@ -71,6 +78,30 @@ func New(service TestService) http.Handler {
 			State:     string(job.State),
 			CreatedAt: job.CreatedAt,
 		}, nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "test.list",
+		Title:       "List recent test jobs",
+		Description: "Read recent test jobs with optional state and target filters. This operation does not require a job id.",
+		Annotations: &mcp.ToolAnnotations{
+			IdempotentHint: true,
+			ReadOnlyHint:   true,
+		},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input listInput) (*mcp.CallToolResult, testtarget.ListResult, error) {
+		query := testtarget.ListQuery{TargetID: input.TargetID, Limit: input.Limit}
+		if input.States != nil {
+			states := make([]testtarget.State, len(*input.States))
+			for i, state := range *input.States {
+				states[i] = testtarget.State(state)
+			}
+			query.States = &states
+		}
+		result, err := service.List(ctx, query)
+		if err != nil {
+			return nil, testtarget.ListResult{}, mapError(err)
+		}
+		return nil, result, nil
 	})
 
 	mcp.AddTool(server, &mcp.Tool{

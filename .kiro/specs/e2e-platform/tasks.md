@@ -73,7 +73,7 @@ Design v1.0 已经总架构审核通过，以下为已实施并验收的 MVP 任
   - 确认恰好一个 `.app`，读取 `CFBundleExecutable`
   - 校验 `Contents/MacOS/<executable>` 是 workspace 内可执行普通文件
   - 通过 argv 启动 Node，不经过 shell
-  - 读取结构化 result，保存日志、断言和截图路径
+  - 读取结构化 result，保存日志、断言和显式启用时的截图路径
   - 覆盖零/多 `.app`、缺 Info.plist、缺 executable、越界、超时和 Node 非零退出
   - _Requirements: 1.1-1.8, 4.1-4.10, 9.1-9.9, 10.1-10.8_
 
@@ -84,20 +84,20 @@ Design v1.0 已经总架构审核通过，以下为已实施并验收的 MVP 任
   - 使用 `_electron.launch` 的 `executablePath` 启动打包应用
   - 取得首窗口，等待 DOM ready，确认主标题可见
   - 点击主标题，断言窗口标题和文本
-  - 保存截图到 job workspace，始终尝试关闭 app
+  - 默认不截图；仅 `capture_screenshot:true` 时保存截图，始终尝试关闭 app
   - 通过 request/result JSON 交换数据，不靠解析人类日志判定结果
   - 向 Node/应用传最小环境 allowlist，移除凭据类变量
   - _Requirements: 1.1-1.8, 7.1-7.8, 9.1-9.9, 10.1-10.8_
 
 - [x] 9. 实现 MCP_Facade
-  - 用 go-sdk v1.8.0 注册恰好 `test.start`、`test.status`、`test.report`
+  - 用 go-sdk v1.8.0 注册恰好 `test.start`、`test.list`、`test.status`、`test.report`
   - 实现输入输出 DTO 和稳定错误映射
   - `test.start` 标记非只读、非幂等
   - 查询 tool 标记只读、幂等
   - 默认监听 `127.0.0.1:8920`，在 `/mcp` 提供 streamable HTTP
-  - `tools/list` 恰好三个 tool
+  - `tools/list` 恰好四个 tool
   - 覆盖未知 target、未知 job、checksum 不匹配、忙和报告未就绪
-  - _Requirements: 7.1-7.8, 8.1-8.9, 10.5-10.7_
+  - _Requirements: 7.1-7.8, 8.1-8.10, 10.5-10.7_
 
 - [x] 10. 启动装配、active 配置与占位示例
   - `cmd/e2e-platform/main.go` 只注册 `macos-electron`
@@ -109,7 +109,7 @@ Design v1.0 已经总架构审核通过，以下为已实施并验收的 MVP 任
   - 增加不可加载的 `ios.json.example`、`android.json.example`、
     `web.json.example`
   - 不创建 iOS、Android、Web Go plugin
-  - _Requirements: 2.1-2.9, 3.1-3.7, 6.1-6.8, 8.1-8.9, 11.1-11.7_
+  - _Requirements: 2.1-2.9, 3.1-3.7, 6.1-6.8, 8.1-8.10, 11.1-11.7_
 
 - [x] 11. 建立 Property 1 与 PBT 门禁
   - 静态扫描平台核包，拒绝具体 plugin import
@@ -125,20 +125,20 @@ Design v1.0 已经总架构审核通过，以下为已实施并验收的 MVP 任
   - 用真实 MCP client 调 `test.start`
   - 轮询 `test.status` 到终态
   - 调 `test.report` 并校验三条断言全部通过
-  - 校验 artifact SHA-256、job 时间、测试日志和截图
-  - 确认截图不是空白占位文件，Electron 窗口真实出现并完成点击
+  - 校验 artifact SHA-256、job 时间、测试日志和结构化断言
+  - 确认 Electron 窗口真实启动并完成点击，默认流程不依赖截图取证
   - 覆盖未知 target、未知 job、checksum 不匹配、忙和报告未就绪
-  - _Requirements: 1.1-1.8, 7.1-7.8, 8.1-8.9, 12.1-12.10_
+  - _Requirements: 1.1-1.8, 7.1-7.8, 8.1-8.10, 12.1-12.10_
 
 - [x] 13. 文档、自 review 与最终验收
-  - README 写清启动、MCP client、三个 tool 示例、数据目录和依赖安装
+  - README 写清启动、MCP client、四个 tool、数据目录和依赖安装
   - 明确只有 `macos-electron` 可用，其他目标只是配置示例
   - 明确本地路径/SHA 是 MVP 接缝，cd-platform 自动联动后置
   - 运行 `go test ./...` 和 `go vet ./...`
   - 单独运行 Property 1
   - 单独运行真实 `TestMCPMacOSElectronE2E`
   - 用唯一哨兵 secret 搜索日志、job、报告、Node 环境和错误结果
-  - 记录实际 job ID、artifact SHA-256、断言摘要和截图路径
+  - 记录实际 job ID、artifact SHA-256 和断言摘要
   - 如实区分“真实 Electron 本地 e2e 已验证”和“iOS/Android/Web、Docker、
     cd-platform 自动联动未验证”
   - _Requirements: 1.1-1.8, 9.1-9.9, 10.1-10.8, 12.1-12.10_
@@ -148,7 +148,20 @@ Design v1.0 已经总架构审核通过，以下为已实施并验收的 MVP 任
   - macOS 默认向 Electron 传 `E2E_HIDDEN=1`
   - hidden 模式隐藏 Dock 和已有/新增 `BrowserWindow`，禁止 focus/show/bringToFront
   - hidden 窗口断言改为主标题已挂载，并拒绝可见、聚焦或 focusable 窗口
-  - hidden 交互使用 DOM click，截图使用 `webContents.capturePage()` NativeImage PNG
+  - hidden 交互使用 DOM click，默认不截图
   - 显式 `hidden:false` 的 visible 集成测试继续验证可见窗口和真实点击
   - README 说明应用强制 show 时 external runner 的固有边界
   - _Requirements: 1.4-1.5, 1.9, 9.10-9.14_
+
+- [x] 15. Leader 全局测试状态查询
+  - 新增只读幂等 `test.list`，支持 states / target_id / limit
+  - 返回 items / has_more / issues 与确定性三级排序
+  - 持久化 `updated_at`，兼容旧记录回退且幂等 Save 不刷新
+  - 单条损坏 job/report 返回 issue，不遮蔽健康结果
+  - evidence_refs 只列实际存在的 job/report/log，不包含 screenshot
+
+- [x] 16. 默认关闭截图
+  - settings 与 runner request 增加 `capture_screenshot`，默认 false
+  - active config 显式 false，关闭时不传 screenshot_path、不调用截图 API
+  - 报告截图路径为空，结构化断言继续完整执行
+  - true 时保留可选诊断能力，但不作为默认验收门禁

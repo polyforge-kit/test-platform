@@ -2,6 +2,7 @@ package macoselectron
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -11,6 +12,35 @@ import (
 
 	"github.com/xt-line/polyforge-kit/test-platform/e2e-platform/internal/testtarget"
 )
+
+func TestRunnerRequestScreenshotIsExplicitAndOptional(t *testing.T) {
+	data, err := json.Marshal(runnerRequest{CaptureScreenshot: false})
+	if err != nil {
+		t.Fatalf("marshal disabled request: %v", err)
+	}
+	var disabled map[string]any
+	if err := json.Unmarshal(data, &disabled); err != nil {
+		t.Fatalf("decode disabled request: %v", err)
+	}
+	if disabled["capture_screenshot"] != false {
+		t.Fatalf("capture_screenshot = %v, want false", disabled["capture_screenshot"])
+	}
+	if _, exists := disabled["screenshot_path"]; exists {
+		t.Fatalf("disabled request contains screenshot_path: %s", data)
+	}
+
+	data, err = json.Marshal(runnerRequest{CaptureScreenshot: true, ScreenshotPath: "/tmp/shot.png"})
+	if err != nil {
+		t.Fatalf("marshal enabled request: %v", err)
+	}
+	var enabled map[string]any
+	if err := json.Unmarshal(data, &enabled); err != nil {
+		t.Fatalf("decode enabled request: %v", err)
+	}
+	if enabled["capture_screenshot"] != true || enabled["screenshot_path"] != "/tmp/shot.png" {
+		t.Fatalf("enabled request = %s", data)
+	}
+}
 
 func codeOf(t *testing.T, err error) string {
 	t.Helper()

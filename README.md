@@ -38,10 +38,16 @@ GitLab -> CI -> cd-platform/build-service -> e2e-platform -> release
 
 `hidden` 默认为 `true`（macOS），测试不会主动聚焦窗口或把 Dock 带到前台：runner
 向应用传 `E2E_HIDDEN=1`，隐藏 Dock 和所有 `BrowserWindow`，用 DOM click 驱动页面，
-再用 `webContents.capturePage()` 截图。应用若自行强制 `show()`，外部无法完全阻止；
-被测应用需要配合 `E2E_HIDDEN=1` 或在 E2E 模式下不主动显示窗口。需要观察真实窗口时，
-可在 `configs/macos-electron.json` 的 plugin settings 中显式设置 `"hidden": false`，
-此时保留可见窗口检查和真实点击。
+并继续执行全部结构化断言。应用若自行强制 `show()`，外部无法完全阻止；被测应用需要
+配合 `E2E_HIDDEN=1` 或在 E2E 模式下不主动显示窗口。需要观察真实窗口时，可在
+`configs/macos-electron.json` 的 plugin settings 中显式设置 `"hidden": false`，此时
+保留可见窗口检查和真实点击。
+
+`capture_screenshot` 默认为 `false`，active config 也显式关闭：默认流程不调用
+`capturePage()` / `page.screenshot()`，不创建或要求 `screenshot.png`，报告的
+`screenshot_path` 为空。仅在本地诊断确有需要时可显式设为 `true`；hidden 模式使用
+`webContents.capturePage()`，visible 模式使用 Playwright 全页截图。可选截图不属于默认
+验收门禁，也不替代结构化断言。
 
 ## 依赖
 
@@ -89,7 +95,7 @@ MCP 默认监听 `http://127.0.0.1:8920/mcp`，只绑定 loopback，无鉴权、
 
 ## MCP 接口
 
-当前实现恰好三个 tool。用任意 MCP streamable HTTP client 连接 `/mcp`。
+当前实现恰好四个 tool。用任意 MCP streamable HTTP client 连接 `/mcp`。
 
 ### test.start（非幂等）
 
@@ -117,15 +123,15 @@ MCP 默认监听 `http://127.0.0.1:8920/mcp`，只绑定 loopback，无鉴权、
 输入 `{"job_id":"job-..."}`，返回结构化报告和报告文件绝对路径。报告未生成时返回
 `report_not_ready`。
 
-## Leader 全局状态查询增量规格（架构已裁决，待实现放行）
+## Leader 全局状态查询
 
 本增量只补「调用方不知道 `job_id` 时如何发现最近、运行中或失败测试」这一条只读
 能力。它不改变 `test.start`、`test.status`、`test.report`，不触发测试，不接入
 cd-platform，也不把当前样例扩张为任意应用通用测试平台。首条主线由跨域 Skill 直接
-调用本事实源 MCP，不新增 Gateway 统一投影服务。实现再次放行前，`tools/list` 仍只有
-上面的三个 tool；本节不是已实现能力声明。
+调用本事实源 MCP，不新增 Gateway 统一投影服务。`tools/list` 暴露本节的 `test.list`
+以及上面的三个 tool。
 
-### `test.list`（拟新增，只读、幂等）
+### `test.list`（只读、幂等）
 
 一个 tool 覆盖三种查询，不再为 recent / running / failed 拆 tool：
 
@@ -147,7 +153,7 @@ cd-platform，也不把当前样例扩张为任意应用通用测试平台。首
 - 先过滤，再按 `updated_at` 降序、`created_at` 降序、`job_id` 降序排列，最后取
   `limit`，从而保证相同数据产生完全一致的结果。
 
-拟定返回：
+返回：
 
 ```json
 {
@@ -226,7 +232,7 @@ job 合法但 `report.json` 损坏时，job 仍进入 `items`，`report_summary`
 调用方不会同时收到看似完整的部分结果。名称不符合 `job-...` 的目录和普通文件延续
 现有 `jobstore.List` 语义，不视为 job，也不进入 `issues`。
 
-### 实现验收（架构放行后）
+### 验证
 
 - Job_Store 单测覆盖 `updated_at` 兼容回退、确定性排序所需输入、损坏/缺失/ID 不匹配
   的 `job.json`，并证明一条坏记录不遮蔽健康记录。
@@ -256,7 +262,7 @@ $E2E_PLATFORM_DATA_DIR/jobs/<job-id>/
   job.json          # job 生命周期记录
   report.json       # 结构化报告（终态写入）
   test.log          # Node runner 的 stdout/stderr
-  screenshot.png    # hidden: capturePage；visible: Playwright 全页截图
+  screenshot.png    # 仅 capture_screenshot: true 时可选生成
   input/artifact.bin # staged 后的产物副本（plugin 只能看到它）
   runner/
     request.json    # Go -> Node 的结构化请求

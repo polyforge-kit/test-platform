@@ -1,15 +1,11 @@
 package integration_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"image"
-	"image/color"
-	_ "image/png"
 	"io"
 	"net/http/httptest"
 	"os"
@@ -131,7 +127,7 @@ func TestMCPMacOSElectronVisibleModeE2E(t *testing.T) {
 }
 
 // runMCPMacOSElectronE2E 跑一条真实的 Electron 端到端：打包样例 .app -> 通过 MCP
-// 触发测试 -> 轮询到终态 -> 读报告，并校验断言、截图、SHA-256 和时间字段。
+// 触发测试 -> 轮询到终态 -> 读报告，并校验断言、SHA-256 和时间字段。
 func runMCPMacOSElectronE2E(t *testing.T, mode electronMode) {
 	t.Helper()
 	if runtime.GOOS != "darwin" {
@@ -240,13 +236,12 @@ func runMCPMacOSElectronE2E(t *testing.T, mode electronMode) {
 	verifyRunnerRequest(t, dataDir, started.JobID, mode)
 	assertEnvironmentSentinelNotPersisted(t, dataDir, started.JobID)
 
-	t.Logf("MCP macOS Electron E2E mode=%s job=%s sha256=%s passed=%d failed=%d screenshot=%s report=%s",
+	t.Logf("MCP macOS Electron E2E mode=%s job=%s sha256=%s passed=%d failed=%d report=%s",
 		mode.name,
 		started.JobID,
 		output.Report.Artifact.SHA256,
 		output.Report.Summary.Passed,
 		output.Report.Summary.Failed,
-		output.Report.ScreenshotPath,
 		output.ReportPath,
 	)
 }
@@ -264,7 +259,7 @@ func loadTargetsForMode(
 	}
 	configDir := t.TempDir()
 	config := fmt.Sprintf(
-		`{"id":%q,"plugin":%q,"settings":{"test_timeout_seconds":120,"hidden":%t}}`+"\n",
+		`{"id":%q,"plugin":%q,"settings":{"test_timeout_seconds":120,"hidden":%t,"capture_screenshot":false}}`+"\n",
 		targetID,
 		targetID,
 		*mode.runnerHidden,
@@ -289,6 +284,12 @@ func verifyRunnerRequest(t *testing.T, dataDir, jobID string, mode electronMode)
 	var request map[string]any
 	if err := json.Unmarshal(data, &request); err != nil {
 		t.Fatalf("decode runner request: %v", err)
+	}
+	if capture, ok := request["capture_screenshot"].(bool); !ok || capture {
+		t.Fatalf("runner request capture_screenshot = %v, want false", request["capture_screenshot"])
+	}
+	if _, exists := request["screenshot_path"]; exists {
+		t.Fatalf("default runner request unexpectedly contains screenshot_path: %s", data)
 	}
 	hidden, exists := request["hidden"]
 	if mode.expectedRequestJSON == nil {
@@ -375,47 +376,12 @@ func verifyReport(t *testing.T, output reportOutput, expectedSHA string, mode el
 	if !filepath.IsAbs(output.ReportPath) || filepath.Base(output.ReportPath) != "report.json" {
 		t.Fatalf("unexpected report path: %s", output.ReportPath)
 	}
-	// 截图必须可解码，且不是只有单一颜色的空白画面。
-	if !filepath.IsAbs(r.ScreenshotPath) {
-		t.Fatalf("screenshot path is not absolute: %s", r.ScreenshotPath)
+	if r.ScreenshotPath != "" {
+		t.Fatalf("default report screenshot_path = %q, want empty", r.ScreenshotPath)
 	}
-	data, err := os.ReadFile(r.ScreenshotPath)
-	if err != nil {
-		t.Fatalf("read screenshot: %v", err)
+	if _, err := os.Stat(filepath.Join(filepath.Dir(output.ReportPath), "screenshot.png")); !os.IsNotExist(err) {
+		t.Fatalf("default flow created screenshot.png: %v", err)
 	}
-	decoded, format, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
-		t.Fatalf("screenshot is not a decodable image: %v", err)
-	}
-	bounds := decoded.Bounds()
-	if format != "png" || bounds.Dx() <= 0 || bounds.Dy() <= 0 {
-		t.Fatalf("screenshot is not a real PNG with positive dimensions: format=%s %dx%d", format, bounds.Dx(), bounds.Dy())
-	}
-	if !hasPixelVariation(decoded) {
-		t.Fatalf("screenshot contains only one sampled color: %s", r.ScreenshotPath)
-	}
-}
-
-func hasPixelVariation(decoded image.Image) bool {
-	bounds := decoded.Bounds()
-	stepX := max(1, bounds.Dx()/32)
-	stepY := max(1, bounds.Dy()/32)
-	var first color.RGBA
-	hasFirst := false
-	for y := bounds.Min.Y; y < bounds.Max.Y; y += stepY {
-		for x := bounds.Min.X; x < bounds.Max.X; x += stepX {
-			pixel := color.RGBAModel.Convert(decoded.At(x, y)).(color.RGBA)
-			if !hasFirst {
-				first = pixel
-				hasFirst = true
-				continue
-			}
-			if pixel != first {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func assertToolCatalog(t *testing.T, ctx context.Context, session *mcp.ClientSession) {
@@ -424,8 +390,8 @@ func assertToolCatalog(t *testing.T, ctx context.Context, session *mcp.ClientSes
 	if err != nil {
 		t.Fatalf("tools/list: %v", err)
 	}
-	if len(result.Tools) != 3 {
-		t.Fatalf("tools/list returned %d tools, want exactly 3", len(result.Tools))
+	if len(result.Tools) != 4 {
+		t.Fatalf("tools/list returned %d tools, want exactly 4", len(result.Tools))
 	}
 	tools := make(map[string]*mcp.Tool, len(result.Tools))
 	var names []string
@@ -434,14 +400,14 @@ func assertToolCatalog(t *testing.T, ctx context.Context, session *mcp.ClientSes
 		names = append(names, tool.Name)
 	}
 	sort.Strings(names)
-	if got, want := strings.Join(names, ","), "test.report,test.start,test.status"; got != want {
+	if got, want := strings.Join(names, ","), "test.list,test.report,test.start,test.status"; got != want {
 		t.Fatalf("tools/list names = %q, want %q", got, want)
 	}
 	start := requireAnnotations(t, tools, "test.start")
 	if start.ReadOnlyHint || start.IdempotentHint {
 		t.Fatalf("test.start annotations = %+v, want non-read-only non-idempotent", start)
 	}
-	for _, name := range []string{"test.status", "test.report"} {
+	for _, name := range []string{"test.list", "test.status", "test.report"} {
 		a := requireAnnotations(t, tools, name)
 		if !a.ReadOnlyHint || !a.IdempotentHint {
 			t.Fatalf("%s annotations = %+v, want read-only idempotent", name, a)

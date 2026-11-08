@@ -53,13 +53,15 @@ plugin。
    不直接启动源码模式。
 4. THE 最小 e2e SHALL 验证首窗口已挂载、点击主标题，并断言窗口标题和页面文本仍
    符合预期；visible 模式 SHALL 额外验证首窗口和主标题真实可见。
-5. THE Test_Plugin SHALL 在测试结束时关闭 Electron 应用，并在条件允许时保存截图。
+5. THE Test_Plugin SHALL 在测试结束时关闭 Electron 应用；截图 SHALL 仅在
+   `capture_screenshot:true` 时保存，默认关闭且不作为验收门禁。
 6. THE E2E_Platform SHALL 持久化 job 状态和结构化报告。
 7. THE MVP SHALL 只注册 `macos-electron` 一个 Test_Target。
 8. THE MVP SHALL NOT 实现 iOS、Android、Web 的真实 plugin，不实现 Docker、多并发、
    分布式节点、cd-platform 自动触发、发布回调或跨机产物下载。
-9. THE `macos-electron` plugin SHALL 默认使用 hidden 模式，不主动聚焦应用窗口；
-   hidden 截图 SHALL 来自 `webContents.capturePage()`，不依赖前台窗口截图。
+9. THE `macos-electron` plugin SHALL 默认使用 hidden 模式，不主动聚焦应用窗口；当
+   显式启用截图时，hidden 截图 SHALL 来自 `webContents.capturePage()`，不依赖前台
+   窗口截图。
 
 ### Requirement 2: 平台核与 Test_Plugin 严格分离
 
@@ -150,8 +152,8 @@ plugin。
    SHALL 进入 `failed`，记录稳定错误码和脱敏消息。源 artifact 校验不通过属于启动
    拒绝，不创建 job。
 6. WHEN 所有断言通过且报告保存成功，THE job SHALL 进入 `succeeded`。
-7. WHEN 任一断言失败，THE job SHALL 进入 `failed`，但 SHALL 保存包含已执行断言和
-   截图的报告。
+7. WHEN 任一断言失败，THE job SHALL 进入 `failed`，但 SHALL 保存包含已执行断言的
+   报告；仅在显式启用且已成功截取时包含截图路径。
 8. THE Test_Job SHALL 记录创建、开始和结束时间。
 9. THE MVP SHALL NOT 自动重试失败测试，不实现等待队列，不实现并发执行。
 
@@ -171,8 +173,8 @@ plugin。
 6. THE E2E_Platform SHALL 明确只支持一个进程独占一个数据目录，不实现跨进程文件锁。
 7. THE 持久化 job、日志和报告 SHALL NOT 包含 token、完整环境变量、签名秘密或应用
    凭据。
-8. THE job workspace SHALL 至少保留 staged artifact、`test.log`、可取得的
-   `screenshot.png` 和 `report.json`。
+8. THE job workspace SHALL 至少保留 staged artifact、`test.log` 和 `report.json`；
+   `screenshot.png` 仅在显式启用截图时可选存在。
 
 ### Requirement 7: 报告可定位、可解释且供 agent 消费
 
@@ -192,7 +194,7 @@ plugin。
 7. `test.report` SHALL 只返回已存在的本地报告，不临时猜测或补造断言结果。
 8. THE report SHALL NOT 包含完整环境变量、进程堆栈、token 或第三方凭据。
 
-### Requirement 8: MCP 对外能力恰好三个 tool
+### Requirement 8: MCP 对外能力恰好四个 tool
 
 **User Story:** 作为 Codex、Claude Code 或 mako 中的 agent，我想通过统一 MCP 接口
 触发测试和读取结果，以便把 e2e 纳入自动化开发流程。
@@ -201,20 +203,22 @@ plugin。
 
 1. THE E2E_Platform SHALL 暴露一个 MCP streamable HTTP endpoint，默认监听
    `127.0.0.1:8920`，路径为 `/mcp`。
-2. THE MCP_Facade SHALL 恰好暴露 `test.start`、`test.status`、`test.report` 三个
-   tool，不为任何测试平台增加专属 tool。
+2. THE MCP_Facade SHALL 恰好暴露 `test.start`、`test.list`、`test.status`、
+   `test.report` 四个 tool，不为任何测试平台增加专属 tool。
 3. `test.start` SHALL 接收 `target_id`、`artifact_path`、`artifact_sha256`，返回
    新 job 的 `job_id`、`state` 和 `created_at`。
-4. `test.status` SHALL 接收 `job_id`，返回 state、stage、时间戳、脱敏错误和 report
+4. `test.list` SHALL 无需 `job_id`，按可选 states、target_id 和 limit 返回最近 job、
+   `has_more` 与损坏记录 issues。
+5. `test.status` SHALL 接收 `job_id`，返回 state、stage、时间戳、脱敏错误和 report
    摘要。
-5. `test.report` SHALL 接收 `job_id`，返回结构化报告和报告文件绝对路径。
-6. `test.start` SHALL 声明为非幂等；`test.status` 和 `test.report` SHALL 声明为
-   只读。
-7. THE MCP_Facade SHALL 只做参数校验、调用平台核和结果映射，不包含测试目标或测试
+6. `test.report` SHALL 接收 `job_id`，返回结构化报告和报告文件绝对路径。
+7. `test.start` SHALL 声明为非幂等；`test.list`、`test.status` 和 `test.report`
+   SHALL 声明为只读、幂等。
+8. THE MCP_Facade SHALL 只做参数校验、调用平台核和结果映射，不包含测试目标或测试
    框架业务判断。
-8. WHEN target、job、artifact、checksum、busy 状态或报告不满足条件，THE
+9. WHEN target、job、artifact、checksum、busy 状态或报告不满足条件，THE
    MCP_Facade SHALL 返回稳定错误码和可行动的安全消息。
-9. THE E2E_Platform SHALL 能用真实 MCP 客户端完成 `tools/list` 和三个 tool 的调用。
+10. THE E2E_Platform SHALL 能用真实 MCP 客户端完成 `tools/list` 和四个 tool 的调用。
 
 ### Requirement 9: macOS Electron plugin 使用 Playwright 而非自造测试框架
 
@@ -250,6 +254,9 @@ plugin。
 13. WHILE hidden 为 `false`，THE runner SHALL 保留窗口/主标题可见断言和真实点击。
 14. THE 文档 SHALL 明确 hidden 模式无法阻止被测应用自行强制显示窗口，应用需配合
     `E2E_HIDDEN=1` 或在 E2E 模式下不主动显示。
+15. THE runner request SHALL 包含 `capture_screenshot` boolean，默认 `false`；关闭时
+    SHALL NOT 调用截图 API、创建或要求截图文件，报告截图路径 SHALL 为空且结构化
+    断言 SHALL 继续执行。
 
 ### Requirement 10: 安全、错误边界与可信输入
 
@@ -304,14 +311,14 @@ plugin。
 2. THE 真实验收 SHALL 通过 MCP 调用 `test.start`，轮询到终态并调用 `test.report`。
 3. THE 验收 SHALL 证明 Electron 首窗口真实出现，点击操作真实执行，断言基于运行中的
    页面。
-4. THE 验收 SHALL 校验报告中的 artifact SHA-256、断言结果、截图和 job 时间字段。
+4. THE 验收 SHALL 校验报告中的 artifact SHA-256、断言结果和 job 时间字段；默认截图
+   关闭，截图不得作为验收门禁。
 5. THE 验收 SHALL 覆盖未知 target、未知 job、checksum 不匹配、测试忙和报告未就绪。
 6. THE `go test ./...` SHALL 全绿。
 7. THE Property 1 SHALL 单独真实执行并证明平台核不含具体 plugin、测试框架或目标
    平台知识。
 8. THE PBT SHALL 使用 `github.com/pgregory.net/rapid v1.3.0`，至少覆盖 job 状态不变式、
    SHA-256 校验关系和报告 JSON 往返。
-9. THE 最终汇报 SHALL 给出实际 job ID、artifact SHA-256、断言摘要、截图路径、测试
-   命令和结果。
+9. THE 最终汇报 SHALL 给出实际 job ID、artifact SHA-256、断言摘要、测试命令和结果。
 10. IF Playwright 依赖或真实 Electron 产物不可用，THEN 最终汇报 SHALL 明确阻塞，
     不得用 mock 结果声明真实 e2e 已通过。

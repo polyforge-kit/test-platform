@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -47,6 +48,8 @@ func sha256Hex(data []byte) string {
 
 type harness struct {
 	service *Service
+	jobs    *jobstore.Store
+	reports *reportstore.Store
 	source  string
 	sha     string
 }
@@ -79,7 +82,7 @@ func newHarness(t *testing.T, plugin testtarget.Plugin) *harness {
 	if err != nil {
 		t.Fatalf("new service: %v", err)
 	}
-	return &harness{service: service, source: source, sha: sha256Hex(payload)}
+	return &harness{service: service, jobs: jobs, reports: reports, source: source, sha: sha256Hex(payload)}
 }
 
 func waitForService(t *testing.T, s *Service) {
@@ -272,5 +275,229 @@ func TestReportUnknownJob(t *testing.T) {
 	_, _, err := h.service.Report(context.Background(), "job-missing")
 	if err == nil || codeOf(t, err) != testtarget.ErrorJobNotFound {
 		t.Fatalf("expected job_not_found, got %v", err)
+	}
+}
+
+func TestListFiltersSortsLimitsAndReportsHasMore(t *testing.T) {
+	h := newHarness(t, passingPlugin())
+	base := time.Date(2026, 11, 8, 8, 0, 0, 0, time.UTC)
+	jobs := []testtarget.Job{
+		listTestJob("job-a", "macos-electron", testtarget.StateFailed, base.Add(time.Minute), base.Add(30*time.Minute)),
+		listTestJob("job-b", "macos-electron", testtarget.StateRunning, base.Add(20*time.Minute), base.Add(30*time.Minute)),
+		listTestJob("job-z", "macos-electron", testtarget.StateFailed, base.Add(20*time.Minute), base.Add(30*time.Minute)),
+		listTestJob("job-old-target", "retired-target", testtarget.StateFailed, base.Add(40*time.Minute), base.Add(40*time.Minute)),
+	}
+	for _, job := range jobs {
+		writeJobRecord(t, h.jobs.Root(), job)
+	}
+
+	limit := 2
+	result, err := h.service.List(context.Background(), testtarget.ListQuery{Limit: &limit})
+	if err != nil {
+		t.Fatalf("list recent: %v", err)
+	}
+	if !result.HasMore {
+		t.Fatal("has_more = false, want true")
+	}
+	if len(result.Items) != 2 || result.Items[0].JobID != "job-old-target" || result.Items[1].JobID != "job-z" {
+		t.Fatalf("recent order = %+v", result.Items)
+	}
+
+	states := []testtarget.State{testtarget.StateFailed}
+	targetID := "macos-electron"
+	filtered, err := h.service.List(context.Background(), testtarget.ListQuery{
+		States:   &states,
+		TargetID: &targetID,
+	})
+	if err != nil {
+		t.Fatalf("list filtered: %v", err)
+	}
+	if filtered.HasMore || len(filtered.Items) != 2 {
+		t.Fatalf("filtered result = %+v", filtered)
+	}
+	if filtered.Items[0].JobID != "job-z" || filtered.Items[1].JobID != "job-a" {
+		t.Fatalf("filtered order = %+v", filtered.Items)
+	}
+	if !filtered.Items[0].UpdatedAt.Equal(base.Add(30 * time.Minute)) {
+		t.Fatalf("updated_at = %s", filtered.Items[0].UpdatedAt)
+	}
+}
+
+func TestListValidatesFiltersAndLimit(t *testing.T) {
+	h := newHarness(t, passingPlugin())
+	emptyStates := []testtarget.State{}
+	badState := []testtarget.State{"unknown"}
+	duplicateStates := []testtarget.State{testtarget.StateFailed, testtarget.StateFailed}
+	emptyTarget := "  "
+	zero := 0
+	tooLarge := 101
+	tests := []testtarget.ListQuery{
+		{States: &emptyStates},
+		{States: &badState},
+		{States: &duplicateStates},
+		{TargetID: &emptyTarget},
+		{Limit: &zero},
+		{Limit: &tooLarge},
+	}
+	for i, query := range tests {
+		if _, err := h.service.List(context.Background(), query); err == nil || codeOf(t, err) != testtarget.ErrorInvalidArgument {
+			t.Fatalf("case %d: expected invalid_argument, got %v", i, err)
+		}
+	}
+}
+
+func TestListDefaultLimitAndEmptyArrays(t *testing.T) {
+	h := newHarness(t, passingPlugin())
+	empty, err := h.service.List(context.Background(), testtarget.ListQuery{})
+	if err != nil {
+		t.Fatalf("list empty: %v", err)
+	}
+	if empty.Items == nil || empty.Issues == nil || len(empty.Items) != 0 || len(empty.Issues) != 0 || empty.HasMore {
+		t.Fatalf("empty result = %#v", empty)
+	}
+
+	base := time.Date(2026, 11, 8, 8, 0, 0, 0, time.UTC)
+	for i := 0; i < 21; i++ {
+		id := fmt.Sprintf("job-default-%02d", i)
+		writeJobRecord(t, h.jobs.Root(), listTestJob(id, "macos-electron", testtarget.StateRunning, base, base.Add(time.Duration(i)*time.Minute)))
+	}
+	result, err := h.service.List(context.Background(), testtarget.ListQuery{})
+	if err != nil {
+		t.Fatalf("list default limit: %v", err)
+	}
+	if len(result.Items) != 20 || !result.HasMore {
+		t.Fatalf("default limit result: items=%d has_more=%t", len(result.Items), result.HasMore)
+	}
+}
+
+func TestListUsesLegacyUpdatedFallbackAndStructuredEvidence(t *testing.T) {
+	h := newHarness(t, passingPlugin())
+	created := time.Date(2026, 11, 8, 8, 0, 0, 0, time.UTC)
+	finished := created.Add(5 * time.Minute)
+	valid := listTestJob("job-valid", "macos-electron", testtarget.StateSucceeded, created, time.Time{})
+	valid.FinishedAt = &finished
+	writeJobRecord(t, h.jobs.Root(), valid)
+	if err := h.reports.Save(testtarget.Report{
+		Version:        1,
+		JobID:          valid.JobID,
+		TargetID:       valid.TargetID,
+		State:          valid.State,
+		Summary:        testtarget.ReportSummary{Passed: 3},
+		ScreenshotPath: filepath.Join(h.jobs.Root(), valid.JobID, "screenshot.png"),
+	}); err != nil {
+		t.Fatalf("save report: %v", err)
+	}
+	logPath, err := h.jobs.LogPath(valid.JobID)
+	if err != nil {
+		t.Fatalf("log path: %v", err)
+	}
+	if err := os.WriteFile(logPath, []byte("structured test log\n"), 0o600); err != nil {
+		t.Fatalf("write log: %v", err)
+	}
+
+	corruptReport := listTestJob("job-corrupt-report", "macos-electron", testtarget.StateFailed, created.Add(-time.Minute), created)
+	writeJobRecord(t, h.jobs.Root(), corruptReport)
+	corruptReportPath, err := h.reports.ReportPath(corruptReport.JobID)
+	if err != nil {
+		t.Fatalf("corrupt report path: %v", err)
+	}
+	if err := os.WriteFile(corruptReportPath, []byte("{bad report"), 0o600); err != nil {
+		t.Fatalf("write corrupt report: %v", err)
+	}
+	corruptJobDir := filepath.Join(h.jobs.Root(), "job-corrupt-job")
+	if err := os.MkdirAll(corruptJobDir, 0o700); err != nil {
+		t.Fatalf("mkdir corrupt job: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptJobDir, "job.json"), []byte("{bad job"), 0o600); err != nil {
+		t.Fatalf("write corrupt job: %v", err)
+	}
+
+	result, err := h.service.List(context.Background(), testtarget.ListQuery{})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(result.Items) != 2 || len(result.Issues) != 2 {
+		t.Fatalf("list result = %+v", result)
+	}
+	var validItem testtarget.ListItem
+	for _, item := range result.Items {
+		if item.JobID == valid.JobID {
+			validItem = item
+		}
+	}
+	if validItem.JobID == "" || !validItem.UpdatedAt.Equal(finished) {
+		t.Fatalf("legacy updated_at fallback item = %+v", validItem)
+	}
+	if !validItem.CreatedAt.Equal(created) || validItem.StartedAt == nil || !validItem.StartedAt.Equal(created) || validItem.FinishedAt == nil || !validItem.FinishedAt.Equal(finished) {
+		t.Fatalf("lifecycle timestamps = %+v", validItem)
+	}
+	if validItem.ArtifactSHA256 != valid.JobID+"-sha" {
+		t.Fatalf("artifact_sha256 = %q", validItem.ArtifactSHA256)
+	}
+	if validItem.ReportSummary == nil || validItem.ReportSummary.Passed != 3 {
+		t.Fatalf("report summary = %+v", validItem.ReportSummary)
+	}
+	wantKinds := []string{"job_record", "report", "test_log"}
+	if len(validItem.EvidenceRefs) != len(wantKinds) {
+		t.Fatalf("evidence refs = %+v", validItem.EvidenceRefs)
+	}
+	for i, ref := range validItem.EvidenceRefs {
+		if ref.Kind != wantKinds[i] {
+			t.Fatalf("evidence[%d] = %+v", i, ref)
+		}
+		if _, err := os.Stat(ref.Path); err != nil {
+			t.Fatalf("evidence[%d] does not exist: %v", i, err)
+		}
+	}
+	if result.Issues[0].JobID != "job-corrupt-job" || result.Issues[0].Code != testtarget.IssueCorruptJobRecord {
+		t.Fatalf("issues[0] = %+v", result.Issues[0])
+	}
+	if result.Issues[1].JobID != "job-corrupt-report" || result.Issues[1].Code != testtarget.IssueCorruptReportRecord {
+		t.Fatalf("issues[1] = %+v", result.Issues[1])
+	}
+}
+
+func TestListRootScanFailureIsInternal(t *testing.T) {
+	h := newHarness(t, passingPlugin())
+	if err := os.Rename(h.jobs.Root(), h.jobs.Root()+"-moved"); err != nil {
+		t.Fatalf("move jobs root: %v", err)
+	}
+	if _, err := h.service.List(context.Background(), testtarget.ListQuery{}); err == nil || codeOf(t, err) != testtarget.ErrorInternal {
+		t.Fatalf("expected internal scan error, got %v", err)
+	}
+}
+
+func listTestJob(id, targetID string, state testtarget.State, created, updated time.Time) testtarget.Job {
+	started := created
+	stage := testtarget.StageFinished
+	if state == testtarget.StateRunning {
+		stage = testtarget.StageRunningTest
+	}
+	return testtarget.Job{
+		Version:   1,
+		JobID:     id,
+		TargetID:  targetID,
+		PluginID:  "macos-electron",
+		Artifact:  testtarget.JobArtifact{SHA256: id + "-sha"},
+		State:     state,
+		Stage:     stage,
+		CreatedAt: created,
+		StartedAt: &started,
+		UpdatedAt: updated,
+	}
+}
+
+func writeJobRecord(t *testing.T, root string, job testtarget.Job) {
+	t.Helper()
+	dir := filepath.Join(root, job.JobID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir job %s: %v", job.JobID, err)
+	}
+	data, err := json.MarshalIndent(job, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal job %s: %v", job.JobID, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "job.json"), append(data, '\n'), 0o600); err != nil {
+		t.Fatalf("write job %s: %v", job.JobID, err)
 	}
 }

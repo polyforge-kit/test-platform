@@ -19,6 +19,7 @@ type JobRepository interface {
 	Create(job testtarget.Job) error
 	Save(job testtarget.Job) error
 	Get(jobID string) (testtarget.Job, error)
+	List() (testtarget.JobScan, error)
 	JobDir(jobID string) (string, error)
 	LogPath(jobID string) (string, error)
 }
@@ -161,6 +162,7 @@ func (s *Service) Start(ctx context.Context, targetID, artifactPath, artifactSHA
 		Stage:     testtarget.StagePreparing,
 		CreatedAt: now,
 		StartedAt: &now,
+		UpdatedAt: now,
 	}
 	if err := s.jobs.Create(job); err != nil {
 		return testtarget.Job{}, &testtarget.TestError{

@@ -2,6 +2,7 @@
   "id": "macos-electron",
   "plugin": "macos-electron",
   "settings": {
-    "test_timeout_seconds": 120
+    "test_timeout_seconds": 120,
+    "capture_screenshot": false
   }
 }

@@ -7,6 +7,8 @@
   complete for the MVP support boundary described below.
 - v1.1, 2026-11-03: default the macOS Electron runner to hidden rendering so
   automation does not steal focus; retain explicit visible mode for regression.
+- v1.2, 2026-11-08: add read-only `test.list` discovery and default screenshot
+  capture off; retain screenshot capture only as an explicit diagnostic option.
 
 ## Overview
 
@@ -24,7 +26,7 @@ MCP test.start
   -> 解包并定位唯一的 .app
   -> Node + playwright-core 以默认 hidden 模式启动 Electron 可执行文件
   -> 首窗口挂载 -> DOM 点击主标题 -> 断言标题和文本
-  -> webContents.capturePage() 截图并保存 report.json
+  -> 保存结构化 report.json（默认不截图）
   -> MCP test.status / test.report 查询
 ```
 
@@ -54,7 +56,7 @@ graph LR
 1. 一个安全的本地 job 生命周期。
 2. 一个可插拔 Test_Plugin 契约。
 3. 一个真实运行的 `macos-electron` plugin。
-4. 恰好三个 MCP tool 和一份可读报告。
+4. 恰好四个 MCP tool 和一份可读报告。
 
 MVP 不做 iOS、Android、Web plugin，不做 Docker、多并发、队列、分布式执行、远程
 产物下载、cd-platform 自动触发、签名、公证、发布、鉴权和前端。
@@ -118,7 +120,7 @@ test-platform/e2e-platform/
     artifactinput/                  # 本地产物校验和 job workspace staging
     jobstore/                       # job.json 原子持久化
     reportstore/                    # report.json 原子持久化
-    mcpfacade/                      # 三个 MCP tool
+    mcpfacade/                      # 四个 MCP tool
     plugins/macoselectron/
       plugin.go                     # .app zip 校验、解包、Node 子进程
       runner/
@@ -203,16 +205,17 @@ active 配置：
   "plugin": "macos-electron",
   "settings": {
     "test_timeout_seconds": 120,
-    "hidden": true
+    "capture_screenshot": false
   }
 }
 ```
 
 配置加载只校验通用字段。`settings` 是不透明数据，由 `Plugin.Validate` 严格解析；
-`macos-electron` 接受正整数超时（默认 120 秒，上限 600 秒）和可选 boolean
-`hidden`。Go plugin 在 `hidden` 缺省时省略 runner request 字段，由 Node runner
-按宿主平台取默认值：macOS 为 `true`，其他平台为 `false`。显式配置只用于本地调试
-visible 路径，不暴露到 MCP 入参。
+`macos-electron` 接受正整数超时（默认 120 秒，上限 600 秒）、可选 boolean `hidden`
+和默认 false 的 `capture_screenshot`。Go plugin 在 `hidden` 缺省时省略 runner request
+字段，由 Node runner 按宿主平台取默认值：macOS 为 `true`，其他平台为 `false`。
+`capture_screenshot:false` 时 runner request 不含截图路径且不调用截图 API；两个开关都
+只用于本地配置，不暴露到 MCP 入参。
 
 `configs/examples/*.json.example` 只记录未来的 target/plugin/settings 形状，不进入
 active target catalog，不创建对应 Go package。
@@ -347,7 +350,7 @@ $E2E_PLATFORM_DATA_DIR/
       job.json
       report.json
       test.log
-      screenshot.png
+      screenshot.png                # 仅 capture_screenshot: true 时可选
       input/
         artifact.zip
       extracted/
@@ -398,7 +401,7 @@ $E2E_PLATFORM_DATA_DIR/
       "duration_ms": 18
     }
   ],
-  "screenshot_path": "/absolute/data/jobs/job-.../screenshot.png",
+  "screenshot_path": "",
   "error": null
 }
 ```
@@ -434,7 +437,7 @@ Go 不直接绑 Playwright，也不自造测试框架。Playwright 的 Electron 
 4. 确认恰好一个 `.app` bundle。
 5. 读取 `Info.plist` 的 `CFBundleExecutable`，校验
    `Contents/MacOS/<executable>` 是 job workspace 内可执行普通文件。
-6. 生成 runner request/result 路径和截图路径。
+6. 生成 runner request/result 路径；仅 `capture_screenshot:true` 时生成截图路径。
 7. 用 argv 启动 Node：
 
 ```text
@@ -442,8 +445,8 @@ node <runner-dir>/runner.mjs <request-json> <result-json>
 ```
 
 8. 等待 Node 在 plugin 超时内结束。
-9. 读取结构化 result；把 assertion 和 screenshot 交回平台核。
-10. 清理进程和临时解包目录；保留报告、截图、staged artifact 和 `test.log`。
+9. 读取结构化 result；把 assertion 和可选 screenshot 交回平台核。
+10. 清理进程和临时解包目录；保留报告、staged artifact、`test.log` 和显式启用时的截图。
 
 命令不经过 shell。请求和结果通过 job workspace 中固定命名的 JSON 文件交换，Go
 不解析 Playwright 的人类日志来判定测试结果。
@@ -483,10 +486,6 @@ await heading.evaluate((node) => node.click());
 
 const title = await page.title();
 const text = await heading.textContent();
-const png = await app.evaluate(async ({ BrowserWindow }) => {
-  const image = await BrowserWindow.getAllWindows()[0].webContents.capturePage();
-  return image.toPNG().toString("base64");
-});
 await app.close();
 ```
 
@@ -496,9 +495,10 @@ await app.close();
 页面控制。
 
 hidden 模式的窗口断言检查所有 `BrowserWindow` 的 `isVisible()`、`isFocused()` 和
-`isFocusable()` 均为 false，并检查 `E2E_HIDDEN=1` 已传到 Electron 主进程。截图取
-NativeImage 的 PNG base64 后写入 job workspace，不调用 `page.screenshot()`，也不
-要求窗口进入前台。hidden 路径禁止主动调用 `focus()`、`show()` 或 `bringToFront()`。
+`isFocusable()` 均为 false，并检查 `E2E_HIDDEN=1` 已传到 Electron 主进程。默认
+`capture_screenshot:false`，不调用任何截图 API；显式开启时 hidden 模式才使用
+`webContents.capturePage()`，visible 模式使用 `page.screenshot()`。hidden 路径禁止
+主动调用 `focus()`、`show()` 或 `bringToFront()`。
 
 最小断言按模式固定为：
 
@@ -525,7 +525,8 @@ runner 的职责是在 Playwright 能控制的 Electron 主进程侧隐藏 Dock 
   `PATH`、`HOME`、`TMPDIR`、`TMP`、`TEMP`、`LANG`、`LC_ALL` 等非凭据变量。
 - 名称匹配 `TOKEN`、`SECRET`、`PASSWORD`、`CREDENTIAL`、`PRIVATE_KEY` 和签名相关
   的变量不进入 Node 或应用环境。
-- runner 即使测试失败也要尽力截图和关闭 app；关闭失败会追加为执行错误。
+- runner 始终尽力关闭 app；仅显式开启截图时在失败后尝试保留截图，关闭失败会追加为
+  执行错误。
 
 ## MCP Contract
 
@@ -552,6 +553,14 @@ runner 的职责是在 Playwright 能控制的 Electron 主进程侧隐藏 Dock 
 ```
 
 标记为非只读、非幂等。
+
+### test.list
+
+输入可选 `states`、`target_id`、`limit`，无需预知 `job_id`。返回按
+`updated_at DESC`、`created_at DESC`、`job_id DESC` 排序的 `items`、精确表示健康
+匹配项被截断的 `has_more`，以及不遮蔽健康结果的损坏记录 `issues`。item 包含状态、
+阶段、错误、报告摘要、生命周期时间、artifact SHA-256 和实际存在的非截图证据引用。
+标记为只读、幂等。
 
 ### test.status
 
@@ -703,9 +712,9 @@ internal/testtarget
 2. 轮询 `test.status` 到终态并调 `test.report`。
 3. 校验 `window_mounted`、DOM click、标题和文本断言全部通过。
 4. 校验三个窗口状态均为不可见、不可聚焦，且 `E2E_HIDDEN=1` 已传递。
-5. 校验 hidden 截图由 NativeImage 生成，可解码且不是空白占位文件。
+5. 校验默认 `capture_screenshot:false`，runner request 无截图路径且报告截图路径为空。
 6. visible 回归显式传 `hidden:false`，校验 `window_visible` 和真实点击仍通过。
-7. 两条路径都校验报告 SHA-256、截图和 job 时间字段。
+7. 两条路径都校验报告 SHA-256、结构化断言和 job 时间字段。
 
 验收命令：
 

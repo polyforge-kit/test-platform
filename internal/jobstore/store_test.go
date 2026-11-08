@@ -1,6 +1,7 @@
 package jobstore
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -45,6 +46,50 @@ func TestCreateGetRoundTrip(t *testing.T) {
 	}
 	if got.JobID != job.JobID || got.State != testtarget.StateRunning {
 		t.Fatalf("round-trip mismatch: %+v", got)
+	}
+	if !got.UpdatedAt.Equal(job.CreatedAt) {
+		t.Fatalf("updated_at = %s, want created_at %s", got.UpdatedAt, job.CreatedAt)
+	}
+}
+
+func TestSaveUpdatesTimestampOnlyForContentChanges(t *testing.T) {
+	store := newStore(t)
+	created := time.Date(2026, 11, 8, 8, 0, 0, 0, time.UTC)
+	job := runningJob("job-updated01")
+	job.CreatedAt = created
+	job.StartedAt = &created
+	if err := store.Create(job); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	changedAt := created.Add(time.Minute)
+	store.now = func() time.Time { return changedAt }
+	stored, err := store.Get(job.JobID)
+	if err != nil {
+		t.Fatalf("get created: %v", err)
+	}
+	stored.Stage = testtarget.StageRunningTest
+	if err := store.Save(stored); err != nil {
+		t.Fatalf("save changed: %v", err)
+	}
+	changed, err := store.Get(job.JobID)
+	if err != nil {
+		t.Fatalf("get changed: %v", err)
+	}
+	if !changed.UpdatedAt.Equal(changedAt) {
+		t.Fatalf("changed updated_at = %s, want %s", changed.UpdatedAt, changedAt)
+	}
+
+	store.now = func() time.Time { return changedAt.Add(time.Hour) }
+	if err := store.Save(changed); err != nil {
+		t.Fatalf("idempotent save: %v", err)
+	}
+	unchanged, err := store.Get(job.JobID)
+	if err != nil {
+		t.Fatalf("get idempotent: %v", err)
+	}
+	if !unchanged.UpdatedAt.Equal(changedAt) {
+		t.Fatalf("idempotent save refreshed updated_at to %s", unchanged.UpdatedAt)
 	}
 }
 
@@ -115,7 +160,8 @@ func TestInterruptRunning(t *testing.T) {
 		t.Fatalf("finish done: %v", err)
 	}
 
-	interrupted, err := store.InterruptRunning(time.Now().UTC())
+	interruptedAt := time.Now().UTC()
+	interrupted, err := store.InterruptRunning(interruptedAt)
 	if err != nil {
 		t.Fatalf("interrupt: %v", err)
 	}
@@ -131,6 +177,9 @@ func TestInterruptRunning(t *testing.T) {
 	}
 	if got.FinishedAt == nil {
 		t.Fatal("interrupted job missing finished_at")
+	}
+	if !got.UpdatedAt.Equal(interruptedAt) {
+		t.Fatalf("interrupted updated_at = %s, want %s", got.UpdatedAt, interruptedAt)
 	}
 	// 已完成的 job 不被触碰。
 	stillDone, err := store.Get("job-done01")
@@ -153,5 +202,60 @@ func TestReadCorruptRecord(t *testing.T) {
 	}
 	if _, err := store.Get("job-bad001"); err == nil {
 		t.Fatal("expected corrupt record to fail decode")
+	}
+}
+
+func TestListReturnsHealthyJobsAndCorruptRecordIssues(t *testing.T) {
+	store := newStore(t)
+	if err := store.Create(runningJob("job-healthy01")); err != nil {
+		t.Fatalf("create healthy: %v", err)
+	}
+
+	badDir := filepath.Join(store.Root(), "job-bad001")
+	if err := os.MkdirAll(badDir, 0o700); err != nil {
+		t.Fatalf("mkdir corrupt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, "job.json"), []byte("{bad json"), 0o600); err != nil {
+		t.Fatalf("write corrupt: %v", err)
+	}
+
+	missingDir := filepath.Join(store.Root(), "job-missing01")
+	if err := os.MkdirAll(missingDir, 0o700); err != nil {
+		t.Fatalf("mkdir missing: %v", err)
+	}
+
+	mismatchDir := filepath.Join(store.Root(), "job-mismatch01")
+	if err := os.MkdirAll(mismatchDir, 0o700); err != nil {
+		t.Fatalf("mkdir mismatch: %v", err)
+	}
+	mismatch, err := json.Marshal(runningJob("job-other01"))
+	if err != nil {
+		t.Fatalf("marshal mismatch: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(mismatchDir, "job.json"), mismatch, 0o600); err != nil {
+		t.Fatalf("write mismatch: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(store.Root(), "not-a-job"), 0o700); err != nil {
+		t.Fatalf("mkdir ignored: %v", err)
+	}
+
+	scan, err := store.List()
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(scan.Jobs) != 1 || scan.Jobs[0].JobID != "job-healthy01" {
+		t.Fatalf("healthy jobs = %+v", scan.Jobs)
+	}
+	wantIDs := []string{"job-bad001", "job-mismatch01", "job-missing01"}
+	if len(scan.Issues) != len(wantIDs) {
+		t.Fatalf("issues = %+v, want %d", scan.Issues, len(wantIDs))
+	}
+	for i, issue := range scan.Issues {
+		if issue.JobID != wantIDs[i] || issue.Code != testtarget.IssueCorruptJobRecord {
+			t.Fatalf("issue[%d] = %+v", i, issue)
+		}
+		if issue.Path != filepath.Join(store.Root(), issue.JobID, "job.json") {
+			t.Fatalf("issue[%d] path = %q", i, issue.Path)
+		}
 	}
 }

@@ -14,6 +14,7 @@ const (
 type Settings struct {
 	TestTimeoutSeconds int
 	Hidden             *bool
+	CaptureScreenshot  bool
 }
 
 func parseSettings(raw json.RawMessage) (Settings, error) {
@@ -30,6 +31,7 @@ func parseSettings(raw json.RawMessage) (Settings, error) {
 	var decoded struct {
 		TestTimeoutSeconds *int  `json:"test_timeout_seconds"`
 		Hidden             *bool `json:"hidden"`
+		CaptureScreenshot  *bool `json:"capture_screenshot"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(trimmed))
 	decoder.DisallowUnknownFields()
@@ -55,5 +57,16 @@ func parseSettings(raw json.RawMessage) (Settings, error) {
 			return Settings{}, fmt.Errorf("hidden must be a boolean")
 		}
 	}
-	return Settings{TestTimeoutSeconds: timeout, Hidden: decoded.Hidden}, nil
+	captureScreenshot := false
+	if value, exists := fields["capture_screenshot"]; exists {
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) || decoded.CaptureScreenshot == nil {
+			return Settings{}, fmt.Errorf("capture_screenshot must be a boolean")
+		}
+		captureScreenshot = *decoded.CaptureScreenshot
+	}
+	return Settings{
+		TestTimeoutSeconds: timeout,
+		Hidden:             decoded.Hidden,
+		CaptureScreenshot:  captureScreenshot,
+	}, nil
 }

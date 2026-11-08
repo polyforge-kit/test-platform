@@ -14,6 +14,7 @@ let screenshotPath = "";
 let fatalError = "";
 let app;
 let hidden = false;
+let captureScreenshot = false;
 
 const record = async (name, action) => {
   const startedAt = performance.now();
@@ -81,6 +82,9 @@ const captureHiddenScreenshot = async () => {
 };
 
 const takeScreenshot = async () => {
+  if (!captureScreenshot) {
+    return;
+  }
   if (hidden) {
     if (!app) {
       return;
@@ -98,7 +102,7 @@ let page;
 try {
   const rawRequest = await fs.readFile(requestPath, "utf8");
   const request = JSON.parse(rawRequest);
-  for (const field of ["executable_path", "screenshot_path", "window_title", "heading_text"]) {
+  for (const field of ["executable_path", "window_title", "heading_text"]) {
     if (typeof request[field] !== "string" || request[field].length === 0) {
       throw new Error(`invalid runner request field: ${field}`);
     }
@@ -108,6 +112,16 @@ try {
       throw new Error(`invalid runner request field: ${field}`);
     }
   }
+  if (typeof request.capture_screenshot !== "boolean") {
+    throw new Error("invalid runner request field: capture_screenshot");
+  }
+  captureScreenshot = request.capture_screenshot;
+  if (captureScreenshot) {
+    if (typeof request.screenshot_path !== "string" || request.screenshot_path.length === 0) {
+      throw new Error("invalid runner request field: screenshot_path");
+    }
+    screenshotPath = path.resolve(request.screenshot_path);
+  }
   hidden = process.platform === "darwin";
   if (Object.hasOwn(request, "hidden")) {
     if (typeof request.hidden !== "boolean") {
@@ -115,8 +129,6 @@ try {
     }
     hidden = request.hidden;
   }
-
-  screenshotPath = path.resolve(request.screenshot_path);
   let heading;
   const launchOptions = {
     executablePath: request.executable_path,
@@ -187,9 +199,8 @@ try {
   await takeScreenshot();
 } catch (error) {
   fatalError = safeMessage(error);
-  if ((hidden && app) || (page && !page.isClosed())) {
+  if (captureScreenshot && ((hidden && app) || (page && !page.isClosed()))) {
     try {
-      screenshotPath = path.resolve(screenshotPath || resultPath + ".png");
       await takeScreenshot();
     } catch (screenshotError) {
       fatalError += `; screenshot failed: ${safeMessage(screenshotError)}`;

@@ -80,7 +80,25 @@ type Job struct {
 	CreatedAt  time.Time   `json:"created_at"`
 	StartedAt  *time.Time  `json:"started_at,omitempty"`
 	FinishedAt *time.Time  `json:"finished_at,omitempty"`
+	UpdatedAt  time.Time   `json:"updated_at,omitempty"`
 	Error      *JobError   `json:"error,omitempty"`
+}
+
+const (
+	IssueCorruptJobRecord    = "corrupt_job_record"
+	IssueCorruptReportRecord = "corrupt_report_record"
+)
+
+type ListIssue struct {
+	JobID   string `json:"job_id"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Path    string `json:"path"`
+}
+
+type JobScan struct {
+	Jobs   []Job
+	Issues []ListIssue
 }
 
 type AssertionResult struct {
@@ -127,6 +145,38 @@ type StatusResult struct {
 	FinishedAt    *time.Time     `json:"finished_at"`
 	Error         *JobError      `json:"error"`
 	ReportSummary *ReportSummary `json:"report_summary"`
+}
+
+type ListQuery struct {
+	States   *[]State
+	TargetID *string
+	Limit    *int
+}
+
+type EvidenceRef struct {
+	Kind string `json:"kind"`
+	Path string `json:"path"`
+}
+
+type ListItem struct {
+	JobID          string         `json:"job_id"`
+	TargetID       string         `json:"target_id"`
+	ArtifactSHA256 string         `json:"artifact_sha256"`
+	State          State          `json:"state"`
+	Stage          Stage          `json:"stage"`
+	Error          *JobError      `json:"error"`
+	ReportSummary  *ReportSummary `json:"report_summary"`
+	CreatedAt      time.Time      `json:"created_at"`
+	StartedAt      *time.Time     `json:"started_at"`
+	FinishedAt     *time.Time     `json:"finished_at"`
+	UpdatedAt      time.Time      `json:"updated_at"`
+	EvidenceRefs   []EvidenceRef  `json:"evidence_refs"`
+}
+
+type ListResult struct {
+	Items   []ListItem  `json:"items"`
+	HasMore bool        `json:"has_more"`
+	Issues  []ListIssue `json:"issues"`
 }
 
 type Target struct {

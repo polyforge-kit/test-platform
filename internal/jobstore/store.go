@@ -21,6 +21,7 @@ var jobIDPattern = regexp.MustCompile(`^job-[A-Za-z0-9-]+$`)
 type Store struct {
 	root string
 	mu   sync.RWMutex
+	now  func() time.Time
 }
 
 func New(root string) (*Store, error) {
@@ -31,7 +32,7 @@ func New(root string) (*Store, error) {
 	if err := os.MkdirAll(absolute, 0o700); err != nil {
 		return nil, fmt.Errorf("create job store root: %w", err)
 	}
-	return &Store{root: absolute}, nil
+	return &Store{root: absolute, now: time.Now}, nil
 }
 
 func (s *Store) Root() string {
@@ -57,6 +58,7 @@ func (s *Store) Create(job testtarget.Job) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create job directory: %w", err)
 	}
+	job.UpdatedAt = job.CreatedAt
 	return s.writeLocked(job)
 }
 
@@ -70,9 +72,14 @@ func (s *Store) Save(job testtarget.Job) error {
 	if err != nil {
 		return err
 	}
-	if existing.State.Terminal() && !reflect.DeepEqual(existing, job) {
+	unchanged := equalExceptUpdatedAt(existing, job)
+	if existing.State.Terminal() && !unchanged {
 		return fmt.Errorf("terminal job %q is immutable", job.JobID)
 	}
+	if unchanged {
+		return nil
+	}
+	job.UpdatedAt = s.now().UTC()
 	return s.writeLocked(job)
 }
 
@@ -85,29 +92,42 @@ func (s *Store) Get(jobID string) (testtarget.Job, error) {
 	return s.readLocked(jobID)
 }
 
-func (s *Store) List() ([]testtarget.Job, error) {
+func (s *Store) List() (testtarget.JobScan, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	entries, err := os.ReadDir(s.root)
 	if err != nil {
-		return nil, fmt.Errorf("list jobs: %w", err)
+		return testtarget.JobScan{}, fmt.Errorf("list jobs: %w", err)
 	}
 	jobs := make([]testtarget.Job, 0, len(entries))
+	issues := make([]testtarget.ListIssue, 0)
 	for _, entry := range entries {
 		if !entry.IsDir() || !jobIDPattern.MatchString(entry.Name()) {
 			continue
 		}
 		job, err := s.readLocked(entry.Name())
 		if err != nil {
-			return nil, fmt.Errorf("read job %s: %w", entry.Name(), err)
+			issues = append(issues, testtarget.ListIssue{
+				JobID:   entry.Name(),
+				Code:    testtarget.IssueCorruptJobRecord,
+				Message: "job record is missing, unreadable, or invalid",
+				Path:    filepath.Join(s.jobDir(entry.Name()), "job.json"),
+			})
+			continue
 		}
 		jobs = append(jobs, job)
 	}
 	sort.Slice(jobs, func(i, j int) bool {
+		if jobs[i].CreatedAt.Equal(jobs[j].CreatedAt) {
+			return jobs[i].JobID < jobs[j].JobID
+		}
 		return jobs[i].CreatedAt.Before(jobs[j].CreatedAt)
 	})
-	return jobs, nil
+	sort.Slice(issues, func(i, j int) bool {
+		return issueLess(issues[i], issues[j])
+	})
+	return testtarget.JobScan{Jobs: jobs, Issues: issues}, nil
 }
 
 func (s *Store) InterruptRunning(now time.Time) ([]string, error) {
@@ -134,6 +154,7 @@ func (s *Store) InterruptRunning(now time.Time) ([]string, error) {
 		job.State = testtarget.StateInterrupted
 		job.Stage = testtarget.StageFinished
 		job.FinishedAt = &finished
+		job.UpdatedAt = finished
 		job.Error = &testtarget.JobError{
 			Code:    testtarget.ErrorInterrupted,
 			Message: "service restarted while test was running",
@@ -228,4 +249,20 @@ func validateJobID(jobID string) error {
 		return fmt.Errorf("invalid job id")
 	}
 	return nil
+}
+
+func equalExceptUpdatedAt(left, right testtarget.Job) bool {
+	left.UpdatedAt = time.Time{}
+	right.UpdatedAt = time.Time{}
+	return reflect.DeepEqual(left, right)
+}
+
+func issueLess(left, right testtarget.ListIssue) bool {
+	if left.JobID != right.JobID {
+		return left.JobID < right.JobID
+	}
+	if left.Code != right.Code {
+		return left.Code < right.Code
+	}
+	return left.Path < right.Path
 }
