@@ -89,7 +89,7 @@ MCP 默认监听 `http://127.0.0.1:8920/mcp`，只绑定 loopback，无鉴权、
 
 ## MCP 接口
 
-恰好三个 tool。用任意 MCP streamable HTTP client 连接 `/mcp`。
+当前实现恰好三个 tool。用任意 MCP streamable HTTP client 连接 `/mcp`。
 
 ### test.start（非幂等）
 
@@ -116,6 +116,128 @@ MCP 默认监听 `http://127.0.0.1:8920/mcp`，只绑定 loopback，无鉴权、
 
 输入 `{"job_id":"job-..."}`，返回结构化报告和报告文件绝对路径。报告未生成时返回
 `report_not_ready`。
+
+## Leader 全局状态查询增量规格（待架构 review，未实现）
+
+本增量只补「调用方不知道 `job_id` 时如何发现最近、运行中或失败测试」这一条只读
+能力。它不改变 `test.start`、`test.status`、`test.report`，不触发测试，不接入
+cd-platform，也不把当前样例扩张为任意应用通用测试平台。架构 review 放行前，
+`tools/list` 仍只有上面的三个 tool；本节不是已实现能力声明。
+
+### `test.list`（拟新增，只读、幂等）
+
+一个 tool 覆盖三种查询，不再为 recent / running / failed 拆 tool：
+
+```json
+{
+  "states": ["running", "failed"],
+  "target_id": "macos-electron",
+  "limit": 20
+}
+```
+
+- `states` 可省略；省略时包含全部状态，即「最近测试」。提供时是
+  `running`、`succeeded`、`failed`、`interrupted` 的非空、无重复数组；
+  `{"states":["running"]}` 和 `{"states":["failed"]}` 分别查询运行中和失败测试。
+- `target_id` 可省略；提供时按 job 记录中的稳定 ID 精确匹配，不要求该历史 target
+  仍在当前配置中。空字符串无效。
+- `limit` 可省略，默认 `20`，合法范围 `1..100`。MVP 不增加 cursor、分页、时间范围
+  或全文搜索；出现超过 100 条结果的真实需求后再评估分页。
+- 先过滤，再按 `updated_at` 降序、`job_id` 降序排列，最后取 `limit`，从而保证相同
+  数据产生完全一致的结果。
+
+拟定返回：
+
+```json
+{
+  "items": [
+    {
+      "job_id": "job-...",
+      "target_id": "macos-electron",
+      "artifact_sha256": "9b18...c38b",
+      "state": "failed",
+      "stage": "finished",
+      "error": {
+        "code": "test_failed",
+        "message": "one or more assertions failed"
+      },
+      "report_summary": {
+        "passed": 2,
+        "failed": 1,
+        "errors": 0
+      },
+      "updated_at": "2026-11-08T08:30:00Z",
+      "evidence_refs": [
+        {
+          "kind": "job_record",
+          "path": "/absolute/data/jobs/job-.../job.json"
+        },
+        {
+          "kind": "report",
+          "path": "/absolute/data/jobs/job-.../report.json"
+        },
+        {
+          "kind": "test_log",
+          "path": "/absolute/data/jobs/job-.../test.log"
+        }
+      ]
+    }
+  ],
+  "issues": []
+}
+```
+
+字段语义归本仓：
+
+- `state`、`stage`、`error` 原样来自 Test_Job；`artifact_sha256` 来自已校验的
+  `job.artifact.sha256`，不返回 source/staged artifact 路径。
+- `report_summary` 只来自已持久化且可解码的 `report.json`；报告尚未生成时为 `null`，
+  不根据 state 或日志猜测。
+- Test_Job 增加持久化的 `updated_at`：创建时等于 `created_at`，状态、阶段或终态内容
+  实际变化并成功保存时更新；完全相同的幂等保存不改变它。兼容没有该字段的旧记录时，
+  按 `finished_at -> started_at -> created_at` 取首个非空值，只在查询结果中补齐，不回写
+  旧文件。
+- `evidence_refs` 只引用实际存在的本地结构化/文本证据，固定按
+  `job_record`、`report`、`test_log` 排序；除 `job_record` 外的文件不存在时省略。
+  本查询不返回、不生成、不校验截图或录屏。
+
+### 损坏记录与错误语义
+
+实现优先复用并扩展 `jobstore.List` 的单次目录扫描：返回所有可解码 job，同时收集单条
+记录问题；不得因一条损坏记录静默消失，也不得遮蔽其他健康 job。合法 job 目录中的
+`job.json` 缺失、JSON 损坏、记录 ID 与目录 ID 不一致时，在 `issues` 中返回
+`corrupt_job_record`、安全消息和该 `job_record` 证据路径；损坏记录不进入 `items`。
+job 合法但 `report.json` 损坏时，job 仍进入 `items`，`report_summary` 为 `null`，并在
+`issues` 中返回 `corrupt_report_record` 和报告路径。`issues` 按 `job_id`、`code`、路径
+升序，保证确定性。`limit` 只限制 `items`；无法判断 state/target 的 job 记录问题始终
+返回，报告问题只检查并返回最终入选的 `items`。两个 `corrupt_*` 是列表内的问题码，
+不是新的 MCP 失败错误码。
+
+仅数据根目录不可读、目录扫描失败等无法形成可信列表的整体故障返回稳定 `internal`；
+调用方不会同时收到看似完整的部分结果。名称不符合 `job-...` 的目录和普通文件延续
+现有 `jobstore.List` 语义，不视为 job，也不进入 `issues`。
+
+### 实现验收（架构放行后）
+
+- Job_Store 单测覆盖 `updated_at` 兼容回退、确定性排序所需输入、损坏/缺失/ID 不匹配
+  的 `job.json`，并证明一条坏记录不遮蔽健康记录。
+- Platform_Core 单测覆盖无筛选最近查询、running/failed 筛选、历史 target 精确筛选、
+  默认/边界/非法 limit、同时间 job ID tie-break、报告缺失与损坏。
+- MCP 契约测试用真实 MCP client 验证 `tools/list` 恰好新增 `test.list`，其 read-only /
+  idempotent annotation、输入校验、结构化字段、排序、limit 和稳定错误均符合本节。
+- 最小检查命令为
+  `go test ./internal/jobstore ./internal/platform ./internal/mcpfacade -count=1`；另用临时
+  job/report JSON 校验命令输出与结构化状态，不解析人类日志作为状态事实源。
+- 本增量不运行 `integration/` 下会截图的旧 Electron E2E，不以截图、录屏、浏览器或
+  UI 取证作为验收依据。
+
+### 跨 Gateway 归一化建议（非本仓契约）
+
+Gateway 若需要统一 Leader 视图，可考虑把本仓结果映射为
+`domain=test`、`id=job_id`、`state`、`stage`、`updated_at`、`target.id`、
+`artifact.sha256`、`summary`、`error`、`evidence_refs`。字段命名、跨域状态枚举及是否
+暴露本地路径不由本仓决定，须由 polyforge / xt 总架构 review；`test.*`、Test_Job 和
+Report 模型仍由 e2e-platform 所有。
 
 ### 稳定错误码
 
