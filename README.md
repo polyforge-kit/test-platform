@@ -117,12 +117,13 @@ MCP 默认监听 `http://127.0.0.1:8920/mcp`，只绑定 loopback，无鉴权、
 输入 `{"job_id":"job-..."}`，返回结构化报告和报告文件绝对路径。报告未生成时返回
 `report_not_ready`。
 
-## Leader 全局状态查询增量规格（待架构 review，未实现）
+## Leader 全局状态查询增量规格（架构已裁决，待实现放行）
 
 本增量只补「调用方不知道 `job_id` 时如何发现最近、运行中或失败测试」这一条只读
 能力。它不改变 `test.start`、`test.status`、`test.report`，不触发测试，不接入
-cd-platform，也不把当前样例扩张为任意应用通用测试平台。架构 review 放行前，
-`tools/list` 仍只有上面的三个 tool；本节不是已实现能力声明。
+cd-platform，也不把当前样例扩张为任意应用通用测试平台。首条主线由跨域 Skill 直接
+调用本事实源 MCP，不新增 Gateway 统一投影服务。实现再次放行前，`tools/list` 仍只有
+上面的三个 tool；本节不是已实现能力声明。
 
 ### `test.list`（拟新增，只读、幂等）
 
@@ -143,8 +144,8 @@ cd-platform，也不把当前样例扩张为任意应用通用测试平台。架
   仍在当前配置中。空字符串无效。
 - `limit` 可省略，默认 `20`，合法范围 `1..100`。MVP 不增加 cursor、分页、时间范围
   或全文搜索；出现超过 100 条结果的真实需求后再评估分页。
-- 先过滤，再按 `updated_at` 降序、`job_id` 降序排列，最后取 `limit`，从而保证相同
-  数据产生完全一致的结果。
+- 先过滤，再按 `updated_at` 降序、`created_at` 降序、`job_id` 降序排列，最后取
+  `limit`，从而保证相同数据产生完全一致的结果。
 
 拟定返回：
 
@@ -166,6 +167,9 @@ cd-platform，也不把当前样例扩张为任意应用通用测试平台。架
         "failed": 1,
         "errors": 0
       },
+      "created_at": "2026-11-08T08:20:00Z",
+      "started_at": "2026-11-08T08:20:01Z",
+      "finished_at": "2026-11-08T08:30:00Z",
       "updated_at": "2026-11-08T08:30:00Z",
       "evidence_refs": [
         {
@@ -183,6 +187,7 @@ cd-platform，也不把当前样例扩张为任意应用通用测试平台。架
       ]
     }
   ],
+  "has_more": false,
   "issues": []
 }
 ```
@@ -193,10 +198,14 @@ cd-platform，也不把当前样例扩张为任意应用通用测试平台。架
   `job.artifact.sha256`，不返回 source/staged artifact 路径。
 - `report_summary` 只来自已持久化且可解码的 `report.json`；报告尚未生成时为 `null`，
   不根据 state 或日志猜测。
+- `created_at`、`started_at`、`finished_at` 原样来自 Test_Job；尚未开始或结束时对应字段
+  为 `null`，不以当前时间补造。
 - Test_Job 增加持久化的 `updated_at`：创建时等于 `created_at`，状态、阶段或终态内容
   实际变化并成功保存时更新；完全相同的幂等保存不改变它。兼容没有该字段的旧记录时，
   按 `finished_at -> started_at -> created_at` 取首个非空值，只在查询结果中补齐，不回写
   旧文件。
+- `has_more` 只表示通过 `states` / `target_id` 筛选的健康 job 数量大于 `limit`；损坏
+  job 及 `issues` 不参与计算。它不表示存在未返回的 issue，也不充当分页 cursor。
 - `evidence_refs` 只引用实际存在的本地结构化/文本证据，固定按
   `job_record`、`report`、`test_log` 排序；除 `job_record` 外的文件不存在时省略。
   本查询不返回、不生成、不校验截图或录屏。
@@ -222,22 +231,16 @@ job 合法但 `report.json` 损坏时，job 仍进入 `items`，`report_summary`
 - Job_Store 单测覆盖 `updated_at` 兼容回退、确定性排序所需输入、损坏/缺失/ID 不匹配
   的 `job.json`，并证明一条坏记录不遮蔽健康记录。
 - Platform_Core 单测覆盖无筛选最近查询、running/failed 筛选、历史 target 精确筛选、
-  默认/边界/非法 limit、同时间 job ID tie-break、报告缺失与损坏。
+  默认/边界/非法 limit、`has_more` 真/假、三级排序 tie-break、三个生命周期时间字段、
+  报告缺失与损坏。
 - MCP 契约测试用真实 MCP client 验证 `tools/list` 恰好新增 `test.list`，其 read-only /
-  idempotent annotation、输入校验、结构化字段、排序、limit 和稳定错误均符合本节。
+  idempotent annotation、输入校验、结构化字段、排序、limit、`has_more` 和稳定错误均
+  符合本节。
 - 最小检查命令为
   `go test ./internal/jobstore ./internal/platform ./internal/mcpfacade -count=1`；另用临时
   job/report JSON 校验命令输出与结构化状态，不解析人类日志作为状态事实源。
 - 本增量不运行 `integration/` 下会截图的旧 Electron E2E，不以截图、录屏、浏览器或
   UI 取证作为验收依据。
-
-### 跨 Gateway 归一化建议（非本仓契约）
-
-Gateway 若需要统一 Leader 视图，可考虑把本仓结果映射为
-`domain=test`、`id=job_id`、`state`、`stage`、`updated_at`、`target.id`、
-`artifact.sha256`、`summary`、`error`、`evidence_refs`。字段命名、跨域状态枚举及是否
-暴露本地路径不由本仓决定，须由 polyforge / xt 总架构 review；`test.*`、Test_Job 和
-Report 模型仍由 e2e-platform 所有。
 
 ### 稳定错误码
 
