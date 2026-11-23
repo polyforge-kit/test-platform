@@ -23,15 +23,16 @@ GitLab -> CI -> cd-platform/build-service -> e2e-platform -> release
   对象存储**后置**，不改 Test_Plugin 的通用输入形状。
 - 已验证：`macos-electron` 本地真实 Electron e2e（fixture 为 build-service 的
   `PolyforgeElectronSample.app`）。
-- 未验证/未实现：iOS / Android / Web、Docker、多并发、cd-platform 自动联动、
-  远程不可信产物、鉴权、发布。
+- 未验证/未实现：任意 Electron 应用、Qt、Flutter、iOS / Android / Web、Docker、
+  多并发、远程不可信产物、鉴权、发布。Gateway 的 Pipeline 编排通过本文的 MCP
+  契约接入，不改变这里唯一真实的 `macos-electron` fixture 范围。
 
 ### 一期支持矩阵
 
 | 能力 | 状态 | 验证边界 |
 |---|---|---|
 | `macos-electron` | 支持 | build-service 的 `PolyforgeElectronSample.app` 单 app zip |
-| 自定义 Electron 应用 | 待接入 | 当前 runner 的窗口标题、主标题和操作断言为样例固定值 |
+| 任意 Electron / Qt / Flutter 应用 | 未实现 | 当前 runner 只验证既有 macOS Electron fixture 的固定断言 |
 | iOS / Android / Web | 未实现 | 只有配置形状示例，没有可执行 plugin |
 | cd-platform 自动取产物 | 未实现 | MVP 只接收本机绝对路径 + SHA-256 |
 | Docker / 多节点 / 多并发 | 未实现 | 当前为单机单并发 job |
@@ -95,23 +96,36 @@ MCP 默认监听 `http://127.0.0.1:8920/mcp`，只绑定 loopback，无鉴权、
 
 ## MCP 接口
 
-当前实现恰好四个 tool。用任意 MCP streamable HTTP client 连接 `/mcp`。
+当前实现恰好五个 tool。用任意 MCP streamable HTTP client 连接 `/mcp`。
+Portal/Gateway 必须把节点、loading、状态、日志和结果直接投影这些 tool 的实际响应；
+不得把日志文本当作状态事实源，也不得在前端补造成功、失败或断言结果。
 
-### test.start（非幂等）
+### test.start（可选幂等键）
 
 输入：
 
 ```json
 {
+  "request_id": "<pipeline_run_id>:test",
   "target_id": "macos-electron",
   "artifact_path": "/absolute/path/PolyforgeElectronSample-macos.zip",
   "artifact_sha256": "9b18...c38b"
 }
 ```
 
-返回新 job 的 `job_id`、`state`、`created_at`。`artifact_path` 指向一个包含恰好一个
-`.app` bundle 的 zip；`artifact_sha256` 是该 zip 的 64 位十六进制 SHA-256。
-有 job 运行中时返回 `test_busy`，不排队。
+返回 `job_id`、可选 `request_id`、`state`、`created_at` 和 `reused`。`artifact_path`
+指向一个包含恰好一个 `.app` bundle 的 zip；`artifact_sha256` 是该 zip 的 64 位十六进制
+SHA-256。
+
+`request_id` 可省略，提供时必须是 1..128 个字符，首字符为字母或数字，其余字符只允许
+字母、数字、`.`、`_`、`:`、`-`。平台持久化该键和规范化输入摘要：同键同输入返回已有
+job 并设置 `reused:true`，包括已有 job 已失败、中断或完成的情况；同键不同输入返回
+`idempotency_conflict`。Gateway 使用 `<pipeline_run_id>:test`，从而在 job 已持久化但
+调用响应丢失或进程崩溃的窗口内重试时不会重复启动测试。省略 `request_id` 时每次调用
+仍表示创建新 job，因此 tool annotation 保持 `idempotentHint:false`。
+
+有其他 job 运行中时返回 `test_busy`，安全消息包含 `active_job_id=<job-id>`；平台不排队、
+不重试、不取消，也不新增 scheduler。失败和中断 job 独立保留，不触发任何下游动作。
 
 ### test.status（只读、幂等）
 
@@ -123,13 +137,32 @@ MCP 默认监听 `http://127.0.0.1:8920/mcp`，只绑定 loopback，无鉴权、
 输入 `{"job_id":"job-..."}`，返回结构化报告和报告文件绝对路径。报告未生成时返回
 `report_not_ready`。
 
+### test.log（只读、幂等）
+
+输入：
+
+```json
+{
+  "job_id": "job-...",
+  "after": 0,
+  "limit_bytes": 65536
+}
+```
+
+`after` 是原始日志的非负字节偏移，默认 `0`；`limit_bytes` 默认 `65536`，合法范围
+`1..262144`。返回脱敏后的 `text`、下一原始字节偏移 `next_after`、`eof` 和
+`truncated`。路径只能由 Job_Store 的 `LogPath(job_id)` 解析，MCP schema 不接受 path。
+未知 job、日志尚未创建和越界/负 offset 分别返回 `job_not_found`、`log_not_ready`、
+`invalid_log_offset`。日志只用于诊断，不能替代 `test.status` 或 `test.report` 作为状态、
+断言或结果事实源；跨分块的残行会被保守遮蔽，避免凭据值在游标边界泄露。
+
 ## Leader 全局状态查询
 
 本增量只补「调用方不知道 `job_id` 时如何发现最近、运行中或失败测试」这一条只读
-能力。它不改变 `test.start`、`test.status`、`test.report`，不触发测试，不接入
-cd-platform，也不把当前样例扩张为任意应用通用测试平台。首条主线由跨域 Skill 直接
-调用本事实源 MCP，不新增 Gateway 统一投影服务。`tools/list` 暴露本节的 `test.list`
-以及上面的三个 tool。
+能力。它不改变 `test.start`、`test.status`、`test.log`、`test.report` 的事实源边界，
+自身不触发测试、不获取构建产物，也不把当前样例扩张为任意应用通用测试平台。Gateway
+可以编排 build/test，但只能投影本事实源 MCP 的实际响应。`tools/list` 暴露本节的
+`test.list` 以及上面的四个 tool。
 
 ### `test.list`（只读、幂等）
 
@@ -239,9 +272,9 @@ job 合法但 `report.json` 损坏时，job 仍进入 `items`，`report_summary`
 - Platform_Core 单测覆盖无筛选最近查询、running/failed 筛选、历史 target 精确筛选、
   默认/边界/非法 limit、`has_more` 真/假、三级排序 tie-break、三个生命周期时间字段、
   报告缺失与损坏。
-- MCP 契约测试用真实 MCP client 验证 `tools/list` 恰好新增 `test.list`，其 read-only /
-  idempotent annotation、输入校验、结构化字段、排序、limit、`has_more` 和稳定错误均
-  符合本节。
+- MCP 契约测试用真实 MCP client 验证五个 tool 的 schema 与 annotation，包括
+  `test.start.request_id` 和不暴露 path 的 `test.log`；并验证结构化字段、排序、limit、
+  `has_more` 和稳定错误。
 - 最小检查命令为
   `go test ./internal/jobstore ./internal/platform ./internal/mcpfacade -count=1`；另用临时
   job/report JSON 校验命令输出与结构化状态，不解析人类日志作为状态事实源。
@@ -250,10 +283,11 @@ job 合法但 `report.json` 损坏时，job 仍进入 `items`，`report_summary`
 
 ### 稳定错误码
 
-`invalid_argument`、`invalid_target`、`test_busy`、`job_not_found`、
+`invalid_argument`、`invalid_target`、`idempotency_conflict`、`test_busy`、`job_not_found`、
 `artifact_unavailable`、`artifact_checksum_mismatch`、`test_failed`、
-`prerequisite_missing`、`report_not_ready`、`internal`。错误形状为 `code: message`，
-消息脱敏，不含堆栈、token 或完整环境。
+`prerequisite_missing`、`report_not_ready`、`log_not_ready`、`invalid_log_offset`、
+`internal`。恢复记录使用的 `interrupted` 也会出现在持久化 job 错误中。MCP 错误形状为
+`code: message`，消息脱敏，不含堆栈、token 或完整环境。
 
 ## 数据布局
 

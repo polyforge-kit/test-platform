@@ -9,6 +9,8 @@
   automation does not steal focus; retain explicit visible mode for regression.
 - v1.2, 2026-11-08: add read-only `test.list` discovery and default screenshot
   capture off; retain screenshot capture only as an explicit diagnostic option.
+- v1.3, 2026-11-23: add durable `test.start` request idempotency and bounded,
+  redacted `test.log` reads as the Portal/Gateway MCP seam.
 
 ## Overview
 
@@ -27,7 +29,7 @@ MCP test.start
   -> Node + playwright-core 以默认 hidden 模式启动 Electron 可执行文件
   -> 首窗口挂载 -> DOM 点击主标题 -> 断言标题和文本
   -> 保存结构化 report.json（默认不截图）
-  -> MCP test.status / test.report 查询
+  -> MCP test.status / test.log / test.report 查询
 ```
 
 测试对象是已打包应用，不是 Electron 源码工程。这样测的是上游真正交付的 bundle，
@@ -56,10 +58,11 @@ graph LR
 1. 一个安全的本地 job 生命周期。
 2. 一个可插拔 Test_Plugin 契约。
 3. 一个真实运行的 `macos-electron` plugin。
-4. 恰好四个 MCP tool 和一份可读报告。
+4. 恰好五个 MCP tool 和一份可读报告。
 
-MVP 不做 iOS、Android、Web plugin，不做 Docker、多并发、队列、分布式执行、远程
-产物下载、cd-platform 自动触发、签名、公证、发布、鉴权和前端。
+MVP 不做任意 Electron、Qt、Flutter、iOS、Android、Web plugin，不做 Docker、多并发、
+队列、分布式执行、远程产物下载、签名、公证、发布、鉴权和前端。Gateway 只通过五个
+MCP tool 编排既有 fixture，不扩张 Test_Plugin 支持面。
 
 ## Architecture
 
@@ -120,7 +123,7 @@ test-platform/e2e-platform/
     artifactinput/                  # 本地产物校验和 job workspace staging
     jobstore/                       # job.json 原子持久化
     reportstore/                    # report.json 原子持久化
-    mcpfacade/                      # 四个 MCP tool
+    mcpfacade/                      # 五个 MCP tool
     plugins/macoselectron/
       plugin.go                     # .app zip 校验、解包、Node 子进程
       runner/
@@ -245,7 +248,7 @@ type Resolver interface {
 
 ### Artifact staging
 
-`test.start` 在占用单并发 job 槽位后，同步完成最小输入检查：
+`test.start` 在创建 job 前同步完成最小输入检查：
 
 1. 解析路径为绝对路径。
 2. 使用 `Lstat` 拒绝符号链接和非普通文件。
@@ -282,10 +285,14 @@ type Service struct {
 
 `Start` 顺序：
 
-1. 在 `activeMu` 下检查并预留唯一 job 槽位。
-2. 解析 target。
-3. 校验源 artifact 文件和 SHA-256；失败时释放槽位，返回稳定错误，不创建 job。
-4. 创建 `running/preparing` job 并立即返回 job ID。
+1. 规范化 target、artifact 绝对路径和小写 SHA-256，计算稳定输入摘要；若提供
+   `request_id`，先从 Job_Store 恢复查询，同键同摘要直接返回原 job，同键不同摘要返回
+   `idempotency_conflict`。
+2. 解析 target，校验源 artifact 文件和 SHA-256；失败时返回稳定错误，不创建 job。
+3. 生成 job ID，在 `activeMu` 下再次查询 request_id，原子判断 busy，并由 Job_Store 在
+   自身互斥区内再次保证 request_id 唯一。
+4. 持久化 `running/preparing` job 及 request_id/input_digest，设置 active job，然后立即
+   返回 job ID。持久化发生在后台执行之前，响应丢失后的 Gateway 重试不会重复启动。
 5. 后台复制 artifact 到 job workspace，再次校验；此阶段失败时把已创建的 job
    置为 `failed`。
 6. 更新为 `running/running_test`，调用 plugin。
@@ -293,8 +300,8 @@ type Service struct {
 8. 全部断言通过则写 `succeeded/finished`；断言失败或执行错误则写
    `failed/finished`；任何退出路径都释放 active job。
 
-忙时 `Start` 返回 `test_busy` 和 active `job_id`，不创建新 job。MVP 没有等待队列，
-调用方自行轮询或稍后重试。
+忙时 `Start` 返回 `test_busy` 和 `active_job_id`，不创建新 job。MVP 没有等待队列、
+cancel、scheduler 或自动 retry；失败和中断不会触发下游。
 
 ### Job 状态机
 
@@ -322,6 +329,8 @@ preparing -> running_test -> recording_report -> finished
 {
   "version": 1,
   "job_id": "job-...",
+  "request_id": "<pipeline_run_id>:test",
+  "input_digest": "...",
   "target_id": "macos-electron",
   "plugin_id": "macos-electron",
   "artifact": {
@@ -536,6 +545,7 @@ runner 的职责是在 Playwright 能控制的 Electron 主进程侧隐藏 Dock 
 
 ```json
 {
+  "request_id": "<pipeline_run_id>:test",
   "target_id": "macos-electron",
   "artifact_path": "/absolute/path/PolyforgeElectronSample-macos.zip",
   "artifact_sha256": "..."
@@ -547,12 +557,17 @@ runner 的职责是在 Playwright 能控制的 Electron 主进程侧隐藏 Dock 
 ```json
 {
   "job_id": "job-...",
+  "request_id": "<pipeline_run_id>:test",
   "state": "running",
-  "created_at": "2026-10-31T12:00:00Z"
+  "created_at": "2026-10-31T12:00:00Z",
+  "reused": false
 }
 ```
 
-标记为非只读、非幂等。
+`request_id` 可省略；合法格式为 1..128 个字符，首字符是字母或数字，其余允许
+`[A-Za-z0-9._:-]`。同键同规范化输入返回原 job 并设置 `reused:true`，同键不同输入返回
+`idempotency_conflict`。Gateway 使用 `<pipeline_run_id>:test`。由于省略 request_id 时
+仍创建新 job，tool 继续标记为非只读、非幂等。
 
 ### test.list
 
@@ -592,6 +607,32 @@ runner 的职责是在 Playwright 能控制的 Electron 主进程侧隐藏 Dock 
 
 `report_summary` 在报告尚未生成时为 null。标记为只读、幂等。
 
+### test.log
+
+```json
+{
+  "job_id": "job-...",
+  "after": 0,
+  "limit_bytes": 65536
+}
+```
+
+返回：
+
+```json
+{
+  "text": "redacted log text",
+  "next_after": 1024,
+  "eof": false,
+  "truncated": true
+}
+```
+
+`after` 是原始日志字节偏移，默认 0；`limit_bytes` 默认 65536，上限 262144。路径只由
+`JobRepository.LogPath(job_id)` 解析，MCP 输入没有 path。返回文本会遮蔽凭据赋值和跨块
+残行，并把无效 UTF-8 规范化；cursor 始终按原始字节推进。日志仅供诊断，不参与 state、
+stage、summary 或 assertion 判定。标记为只读、幂等。
+
 ### test.report
 
 ```json
@@ -625,10 +666,15 @@ runner 的职责是在 Playwright 能控制的 Electron 主进程侧隐藏 Dock 
 
 MCP_Facade 只做参数校验和错误映射，不判断 target 或测试框架语义。稳定错误类别：
 
+`test.start` 和 `test.log` 公开包含 pattern/minimum/maximum 的严格 JSON Schema，但使用
+官方 SDK 的低层 handler 自行解码。这样 schema 仍可指导客户端，同时显式空 request_id、
+负 after 等违规不会在业务代码前被 SDK 改写为泛化校验文本，而是稳定映射为下表错误。
+
 | code | 含义 |
 |---|---|
 | `invalid_argument` | MCP 参数缺失或格式非法 |
 | `invalid_target` | target 未配置或 plugin 不可解析 |
+| `idempotency_conflict` | request_id 已绑定不同的规范化输入 |
 | `test_busy` | 已有 running job |
 | `job_not_found` | job ID 不存在 |
 | `artifact_unavailable` | 源产物不存在、不是普通文件或不可读取 |
@@ -636,6 +682,8 @@ MCP_Facade 只做参数校验和错误映射，不判断 target 或测试框架�
 | `test_failed` | 断言失败或 plugin 执行失败后的终态查询 |
 | `prerequisite_missing` | node、ditto、plutil 或 Playwright runner 不可用 |
 | `report_not_ready` | 报告尚未生成 |
+| `log_not_ready` | job 存在但日志尚未创建 |
+| `invalid_log_offset` | after 为负数或超过当前日志大小 |
 | `internal` | 未归类内部错误，对外消息脱敏 |
 
 错误结果使用稳定 `code: message` 文本形状，与 build-service 的门面模式一致。
@@ -763,12 +811,11 @@ E2E_Platform 不调用 build-service，也不 import 其内部包。调用方负
 的 artifact 元数据映射为 `test.start` 参数。这样 build-service 与 e2e-platform
 可以独立演进。
 
-后续自动联动的推荐方向是增加一个薄编排层或让 CI/agent 顺序调用
-`build.start -> build.status -> build.artifact -> test.start`。它只搬运稳定元数据，
-不把 build-service 类型泄漏进 Test_Plugin。
-
-自动联动明确后置，因为当前手工传路径足以验证测试平台本身，且 build-service 与
-test-platform 的 job/artifact contract 还需在真实串联中观察。
+Gateway 后端负责 Pipeline 编排，顺序调用
+`build.start -> build.status -> build.artifact -> test.start`，并以
+`<pipeline_run_id>:test` 作为 request_id。它只搬运稳定元数据，不把 build-service 类型
+泄漏进 Test_Plugin，也不在 e2e-platform 内新增 scheduler、queue、cancel 或 retry。
+Portal 的节点、loading 和结果只投影 `test.start/status/list/log/report` 的实际响应。
 
 ## Security Boundary
 

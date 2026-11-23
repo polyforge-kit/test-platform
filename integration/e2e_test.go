@@ -390,8 +390,8 @@ func assertToolCatalog(t *testing.T, ctx context.Context, session *mcp.ClientSes
 	if err != nil {
 		t.Fatalf("tools/list: %v", err)
 	}
-	if len(result.Tools) != 4 {
-		t.Fatalf("tools/list returned %d tools, want exactly 4", len(result.Tools))
+	if len(result.Tools) != 5 {
+		t.Fatalf("tools/list returned %d tools, want exactly 5", len(result.Tools))
 	}
 	tools := make(map[string]*mcp.Tool, len(result.Tools))
 	var names []string
@@ -400,14 +400,14 @@ func assertToolCatalog(t *testing.T, ctx context.Context, session *mcp.ClientSes
 		names = append(names, tool.Name)
 	}
 	sort.Strings(names)
-	if got, want := strings.Join(names, ","), "test.list,test.report,test.start,test.status"; got != want {
+	if got, want := strings.Join(names, ","), "test.list,test.log,test.report,test.start,test.status"; got != want {
 		t.Fatalf("tools/list names = %q, want %q", got, want)
 	}
 	start := requireAnnotations(t, tools, "test.start")
 	if start.ReadOnlyHint || start.IdempotentHint {
 		t.Fatalf("test.start annotations = %+v, want non-read-only non-idempotent", start)
 	}
-	for _, name := range []string{"test.list", "test.status", "test.report"} {
+	for _, name := range []string{"test.list", "test.status", "test.log", "test.report"} {
 		a := requireAnnotations(t, tools, name)
 		if !a.ReadOnlyHint || !a.IdempotentHint {
 			t.Fatalf("%s annotations = %+v, want read-only idempotent", name, a)

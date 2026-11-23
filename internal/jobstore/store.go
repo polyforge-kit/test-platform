@@ -17,6 +17,8 @@ import (
 )
 
 var jobIDPattern = regexp.MustCompile(`^job-[A-Za-z0-9-]+$`)
+var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+var digestPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 type Store struct {
 	root string
@@ -43,11 +45,21 @@ func (s *Store) Create(job testtarget.Job) error {
 	if err := validateJobID(job.JobID); err != nil {
 		return err
 	}
+	if err := validateIdempotency(job.RequestID, job.InputDigest); err != nil {
+		return err
+	}
 	if job.State != testtarget.StateRunning {
 		return fmt.Errorf("new job must be running")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if job.RequestID != "" {
+		if _, err := s.findByRequestIDLocked(job.RequestID); err == nil {
+			return testtarget.ErrRequestIDExists
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("check request id uniqueness: %w", err)
+		}
+	}
 
 	dir := s.jobDir(job.JobID)
 	if _, err := os.Stat(filepath.Join(dir, "job.json")); err == nil {
@@ -62,8 +74,20 @@ func (s *Store) Create(job testtarget.Job) error {
 	return s.writeLocked(job)
 }
 
+func (s *Store) FindByRequestID(requestID string) (testtarget.Job, error) {
+	if !requestIDPattern.MatchString(requestID) {
+		return testtarget.Job{}, fmt.Errorf("invalid request id")
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.findByRequestIDLocked(requestID)
+}
+
 func (s *Store) Save(job testtarget.Job) error {
 	if err := validateJobID(job.JobID); err != nil {
+		return err
+	}
+	if err := validateIdempotency(job.RequestID, job.InputDigest); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -71,6 +95,9 @@ func (s *Store) Save(job testtarget.Job) error {
 	existing, err := s.readLocked(job.JobID)
 	if err != nil {
 		return err
+	}
+	if existing.RequestID != job.RequestID || existing.InputDigest != job.InputDigest {
+		return fmt.Errorf("job idempotency fields are immutable")
 	}
 	unchanged := equalExceptUpdatedAt(existing, job)
 	if existing.State.Terminal() && !unchanged {
@@ -237,7 +264,39 @@ func (s *Store) readLocked(jobID string) (testtarget.Job, error) {
 	if job.JobID != jobID {
 		return testtarget.Job{}, fmt.Errorf("job record id mismatch")
 	}
+	if err := validateIdempotency(job.RequestID, job.InputDigest); err != nil {
+		return testtarget.Job{}, fmt.Errorf("invalid job idempotency fields: %w", err)
+	}
 	return job, nil
+}
+
+func (s *Store) findByRequestIDLocked(requestID string) (testtarget.Job, error) {
+	entries, err := os.ReadDir(s.root)
+	if err != nil {
+		return testtarget.Job{}, fmt.Errorf("list jobs: %w", err)
+	}
+	var found *testtarget.Job
+	for _, entry := range entries {
+		if !entry.IsDir() || !jobIDPattern.MatchString(entry.Name()) {
+			continue
+		}
+		job, err := s.readLocked(entry.Name())
+		if err != nil {
+			return testtarget.Job{}, fmt.Errorf("read job %s: %w", entry.Name(), err)
+		}
+		if job.RequestID != requestID {
+			continue
+		}
+		if found != nil {
+			return testtarget.Job{}, fmt.Errorf("duplicate request id %q", requestID)
+		}
+		copy := job
+		found = &copy
+	}
+	if found == nil {
+		return testtarget.Job{}, os.ErrNotExist
+	}
+	return *found, nil
 }
 
 func (s *Store) jobDir(jobID string) string {
@@ -247,6 +306,19 @@ func (s *Store) jobDir(jobID string) string {
 func validateJobID(jobID string) error {
 	if !jobIDPattern.MatchString(jobID) || strings.Contains(jobID, "..") {
 		return fmt.Errorf("invalid job id")
+	}
+	return nil
+}
+
+func validateIdempotency(requestID, inputDigest string) error {
+	if requestID == "" && inputDigest == "" {
+		return nil
+	}
+	if !requestIDPattern.MatchString(requestID) {
+		return fmt.Errorf("invalid request id")
+	}
+	if !digestPattern.MatchString(inputDigest) {
+		return fmt.Errorf("invalid input digest")
 	}
 	return nil
 }

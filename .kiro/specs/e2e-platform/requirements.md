@@ -58,7 +58,8 @@ plugin。
 6. THE E2E_Platform SHALL 持久化 job 状态和结构化报告。
 7. THE MVP SHALL 只注册 `macos-electron` 一个 Test_Target。
 8. THE MVP SHALL NOT 实现 iOS、Android、Web 的真实 plugin，不实现 Docker、多并发、
-   分布式节点、cd-platform 自动触发、发布回调或跨机产物下载。
+   分布式节点、发布回调或跨机产物下载；Gateway MAY 通过 MCP 编排 build/test，但
+   e2e-platform SHALL NOT 内置该调度逻辑。
 9. THE `macos-electron` plugin SHALL 默认使用 hidden 模式，不主动聚焦应用窗口；当
    显式启用截图时，hidden 截图 SHALL 来自 `webContents.capturePage()`，不依赖前台
    窗口截图。
@@ -156,6 +157,14 @@ plugin。
    报告；仅在显式启用且已成功截取时包含截图路径。
 8. THE Test_Job SHALL 记录创建、开始和结束时间。
 9. THE MVP SHALL NOT 自动重试失败测试，不实现等待队列，不实现并发执行。
+10. `test.start` MAY 接收合法的可选 `request_id`；格式 SHALL 为 1..128 个字符，首字符
+    为字母或数字，其余只允许字母、数字、`.`、`_`、`:`、`-`。
+11. WHEN `request_id` 已存在且规范化输入相同，THE E2E_Platform SHALL 返回原 job；
+    WHEN 同键输入不同，THEN SHALL 返回 `idempotency_conflict`。
+12. THE Test_Job SHALL 持久化 `request_id` 和规范化输入摘要，使服务重启后仍能去重；
+    Gateway SHALL 使用 `<pipeline_run_id>:test` 避免响应丢失窗口重复启动。
+13. `test_busy` SHALL 包含 `active_job_id`。失败或中断 SHALL NOT 触发下游，且每个 job
+    SHALL 独立保留。
 
 ### Requirement 6: Job 与报告使用本地持久化并支持重启识别
 
@@ -175,6 +184,8 @@ plugin。
    凭据。
 8. THE job workspace SHALL 至少保留 staged artifact、`test.log` 和 `report.json`；
    `screenshot.png` 仅在显式启用截图时可选存在。
+9. THE Job_Store SHALL 支持按 `request_id` 恢复查询并在创建临界区内保证键唯一；若损坏
+   记录使唯一性无法可信判断，SHALL 失败关闭而不是创建可能重复的 job。
 
 ### Requirement 7: 报告可定位、可解释且供 agent 消费
 
@@ -194,7 +205,7 @@ plugin。
 7. `test.report` SHALL 只返回已存在的本地报告，不临时猜测或补造断言结果。
 8. THE report SHALL NOT 包含完整环境变量、进程堆栈、token 或第三方凭据。
 
-### Requirement 8: MCP 对外能力恰好四个 tool
+### Requirement 8: MCP 对外能力恰好五个 tool
 
 **User Story:** 作为 Codex、Claude Code 或 mako 中的 agent，我想通过统一 MCP 接口
 触发测试和读取结果，以便把 e2e 纳入自动化开发流程。
@@ -203,22 +214,30 @@ plugin。
 
 1. THE E2E_Platform SHALL 暴露一个 MCP streamable HTTP endpoint，默认监听
    `127.0.0.1:8920`，路径为 `/mcp`。
-2. THE MCP_Facade SHALL 恰好暴露 `test.start`、`test.list`、`test.status`、
-   `test.report` 四个 tool，不为任何测试平台增加专属 tool。
-3. `test.start` SHALL 接收 `target_id`、`artifact_path`、`artifact_sha256`，返回
-   新 job 的 `job_id`、`state` 和 `created_at`。
+2. THE MCP_Facade SHALL 恰好暴露 `test.start`、`test.list`、`test.status`、`test.log`、
+   `test.report` 五个通用 tool，不为未实现的平台增加专属 tool。
+3. `test.start` SHALL 接收可选 `request_id` 以及 `target_id`、`artifact_path`、
+   `artifact_sha256`，返回 job 的 `job_id`、`request_id`、`state`、`created_at` 和
+   `reused`。
 4. `test.list` SHALL 无需 `job_id`，按可选 states、target_id 和 limit 返回最近 job、
    `has_more` 与损坏记录 issues。
 5. `test.status` SHALL 接收 `job_id`，返回 state、stage、时间戳、脱敏错误和 report
    摘要。
 6. `test.report` SHALL 接收 `job_id`，返回结构化报告和报告文件绝对路径。
-7. `test.start` SHALL 声明为非幂等；`test.list`、`test.status` 和 `test.report`
-   SHALL 声明为只读、幂等。
-8. THE MCP_Facade SHALL 只做参数校验、调用平台核和结果映射，不包含测试目标或测试
+7. `test.log` SHALL 只接收 `job_id`、可选非负字节偏移 `after` 和范围为
+   `1..262144` 的 `limit_bytes`，返回脱敏 `text`、`next_after`、`eof`、`truncated`；
+   路径 SHALL 只由 Job_Store 解析，调用方 SHALL NOT 传 path。
+8. `test.start` SHALL 声明为非幂等，因为未提供 `request_id` 时仍创建新 job；
+   `test.list`、`test.status`、`test.log` 和 `test.report` SHALL 声明为只读、幂等。
+9. THE MCP_Facade SHALL 只做参数校验、调用平台核和结果映射，不包含测试目标或测试
    框架业务判断。
-9. WHEN target、job、artifact、checksum、busy 状态或报告不满足条件，THE
+10. WHEN target、job、artifact、checksum、idempotency、busy、日志或报告不满足条件，THE
    MCP_Facade SHALL 返回稳定错误码和可行动的安全消息。
-10. THE E2E_Platform SHALL 能用真实 MCP 客户端完成 `tools/list` 和四个 tool 的调用。
+11. 未知 job、日志未创建、坏 offset SHALL 分别返回 `job_not_found`、`log_not_ready`、
+    `invalid_log_offset`；日志 SHALL NOT 作为状态或报告事实源。
+12. THE E2E_Platform SHALL 能用官方 MCP 客户端完成 `tools/list` 和五个 tool 的契约调用。
+13. Portal 的节点、loading、状态和结果 SHALL 只依赖 `test.start/status/list/log/report` 的
+    实际响应，不根据日志文本或前端本地状态补造测试事实。
 
 ### Requirement 9: macOS Electron plugin 使用 Playwright 而非自造测试框架
 

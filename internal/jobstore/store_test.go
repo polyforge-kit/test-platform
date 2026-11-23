@@ -110,6 +110,104 @@ func TestCreateRejectsInvalidID(t *testing.T) {
 	}
 }
 
+func TestRequestIDPersistsAndRecovers(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "jobs")
+	store, err := New(root)
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	job := runningJob("job-request01")
+	job.RequestID = "pipeline-123:test"
+	job.InputDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if err := store.Create(job); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	reopened, err := New(root)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	got, err := reopened.FindByRequestID(job.RequestID)
+	if err != nil {
+		t.Fatalf("find after reopen: %v", err)
+	}
+	if got.JobID != job.JobID || got.InputDigest != job.InputDigest {
+		t.Fatalf("recovered job = %+v", got)
+	}
+}
+
+func TestCreateEnforcesRequestIDUniqueness(t *testing.T) {
+	store := newStore(t)
+	first := runningJob("job-request01")
+	first.RequestID = "pipeline-123:test"
+	first.InputDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if err := store.Create(first); err != nil {
+		t.Fatalf("create first: %v", err)
+	}
+	second := runningJob("job-request02")
+	second.RequestID = first.RequestID
+	second.InputDigest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if err := store.Create(second); !errors.Is(err, testtarget.ErrRequestIDExists) {
+		t.Fatalf("duplicate request id error = %v", err)
+	}
+}
+
+func TestRequestIDLookupFailsClosedOnCorruptRecord(t *testing.T) {
+	store := newStore(t)
+	job := runningJob("job-request01")
+	job.RequestID = "pipeline-123:test"
+	job.InputDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if err := store.Create(job); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	badDir := filepath.Join(store.Root(), "job-corrupt01")
+	if err := os.MkdirAll(badDir, 0o700); err != nil {
+		t.Fatalf("mkdir corrupt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, "job.json"), []byte("{bad"), 0o600); err != nil {
+		t.Fatalf("write corrupt: %v", err)
+	}
+	if _, err := store.FindByRequestID(job.RequestID); err == nil {
+		t.Fatal("expected corrupt record to make request lookup fail closed")
+	}
+	other := runningJob("job-request02")
+	other.RequestID = "pipeline-456:test"
+	other.InputDigest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if err := store.Create(other); err == nil {
+		t.Fatal("expected corrupt record to block request-id uniqueness decision")
+	}
+}
+
+func TestCreateValidatesIdempotencyFields(t *testing.T) {
+	store := newStore(t)
+	badRequest := runningJob("job-request01")
+	badRequest.RequestID = "bad/request"
+	badRequest.InputDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if err := store.Create(badRequest); err == nil {
+		t.Fatal("expected invalid request id")
+	}
+	badDigest := runningJob("job-request02")
+	badDigest.RequestID = "pipeline-123:test"
+	badDigest.InputDigest = "bad"
+	if err := store.Create(badDigest); err == nil {
+		t.Fatal("expected invalid input digest")
+	}
+}
+
+func TestSaveRejectsIdempotencyMutation(t *testing.T) {
+	store := newStore(t)
+	job := runningJob("job-request01")
+	job.RequestID = "pipeline-123:test"
+	job.InputDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if err := store.Create(job); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	job.RequestID = "pipeline-456:test"
+	if err := store.Save(job); err == nil {
+		t.Fatal("expected request id mutation to be rejected")
+	}
+}
+
 func TestGetUnknownIsNotExist(t *testing.T) {
 	store := newStore(t)
 	_, err := store.Get("job-missing")

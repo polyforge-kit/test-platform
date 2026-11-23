@@ -89,13 +89,13 @@ Design v1.0 已经总架构审核通过，以下为已实施并验收的 MVP 任
   - 向 Node/应用传最小环境 allowlist，移除凭据类变量
   - _Requirements: 1.1-1.8, 7.1-7.8, 9.1-9.9, 10.1-10.8_
 
-- [x] 9. 实现 MCP_Facade
-  - 用 go-sdk v1.8.0 注册恰好 `test.start`、`test.list`、`test.status`、`test.report`
+- [x] 9. 实现 MCP_Facade 初始契约
+  - 用 go-sdk v1.8.0 注册初始 `test.start`、`test.list`、`test.status`、`test.report`
   - 实现输入输出 DTO 和稳定错误映射
   - `test.start` 标记非只读、非幂等
   - 查询 tool 标记只读、幂等
   - 默认监听 `127.0.0.1:8920`，在 `/mcp` 提供 streamable HTTP
-  - `tools/list` 恰好四个 tool
+  - `tools/list` 暴露初始四个 tool
   - 覆盖未知 target、未知 job、checksum 不匹配、忙和报告未就绪
   - _Requirements: 7.1-7.8, 8.1-8.10, 10.5-10.7_
 
@@ -131,7 +131,7 @@ Design v1.0 已经总架构审核通过，以下为已实施并验收的 MVP 任
   - _Requirements: 1.1-1.8, 7.1-7.8, 8.1-8.10, 12.1-12.10_
 
 - [x] 13. 文档、自 review 与最终验收
-  - README 写清启动、MCP client、四个 tool、数据目录和依赖安装
+  - README 写清启动、MCP client、当期 tool、数据目录和依赖安装
   - 明确只有 `macos-electron` 可用，其他目标只是配置示例
   - 明确本地路径/SHA 是 MVP 接缝，cd-platform 自动联动后置
   - 运行 `go test ./...` 和 `go vet ./...`
@@ -165,3 +165,13 @@ Design v1.0 已经总架构审核通过，以下为已实施并验收的 MVP 任
   - active config 显式 false，关闭时不传 screenshot_path、不调用截图 API
   - 报告截图路径为空，结构化断言继续完整执行
   - true 时保留可选诊断能力，但不作为默认验收门禁
+
+- [x] 17. Portal/Gateway MCP 正式接缝
+  - `test.start` 增加可选 request_id，限制格式和长度，持久化规范化输入摘要
+  - 同键同输入恢复原 job，同键不同输入返回 `idempotency_conflict`
+  - busy 保持单并发无队列，并返回 `active_job_id`
+  - 新增只读幂等 `test.log`，只接 job_id、after、limit_bytes，不接受 path
+  - 日志按原始字节游标读取，限制 256 KiB，脱敏凭据和跨块残行
+  - 官方 MCP client 覆盖五个 tool、schema、annotation 和结构化输出
+  - Job_Store 覆盖 request_id 重启恢复、唯一性与损坏记录失败关闭
+  - 保持唯一真实 `macos-electron` fixture，不扩张任意 Electron、Qt、Flutter 或移动/Web

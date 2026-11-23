@@ -33,6 +33,7 @@ const (
 const (
 	ErrorInvalidArgument          = "invalid_argument"
 	ErrorInvalidTarget            = "invalid_target"
+	ErrorIdempotencyConflict      = "idempotency_conflict"
 	ErrorTestBusy                 = "test_busy"
 	ErrorJobNotFound              = "job_not_found"
 	ErrorArtifactUnavailable      = "artifact_unavailable"
@@ -40,6 +41,8 @@ const (
 	ErrorTestFailed               = "test_failed"
 	ErrorPrerequisiteMissing      = "prerequisite_missing"
 	ErrorReportNotReady           = "report_not_ready"
+	ErrorLogNotReady              = "log_not_ready"
+	ErrorInvalidLogOffset         = "invalid_log_offset"
 	ErrorInternal                 = "internal"
 	ErrorInterrupted              = "interrupted"
 )
@@ -70,18 +73,32 @@ type JobArtifact struct {
 }
 
 type Job struct {
-	Version    int         `json:"version"`
-	JobID      string      `json:"job_id"`
-	TargetID   string      `json:"target_id"`
-	PluginID   string      `json:"plugin_id"`
-	Artifact   JobArtifact `json:"artifact"`
-	State      State       `json:"state"`
-	Stage      Stage       `json:"stage"`
-	CreatedAt  time.Time   `json:"created_at"`
-	StartedAt  *time.Time  `json:"started_at,omitempty"`
-	FinishedAt *time.Time  `json:"finished_at,omitempty"`
-	UpdatedAt  time.Time   `json:"updated_at,omitempty"`
-	Error      *JobError   `json:"error,omitempty"`
+	Version     int         `json:"version"`
+	JobID       string      `json:"job_id"`
+	RequestID   string      `json:"request_id,omitempty"`
+	InputDigest string      `json:"input_digest,omitempty"`
+	TargetID    string      `json:"target_id"`
+	PluginID    string      `json:"plugin_id"`
+	Artifact    JobArtifact `json:"artifact"`
+	State       State       `json:"state"`
+	Stage       Stage       `json:"stage"`
+	CreatedAt   time.Time   `json:"created_at"`
+	StartedAt   *time.Time  `json:"started_at,omitempty"`
+	FinishedAt  *time.Time  `json:"finished_at,omitempty"`
+	UpdatedAt   time.Time   `json:"updated_at,omitempty"`
+	Error       *JobError   `json:"error,omitempty"`
+}
+
+type StartRequest struct {
+	RequestID      string
+	TargetID       string
+	ArtifactPath   string
+	ArtifactSHA256 string
+}
+
+type StartResult struct {
+	Job    Job
+	Reused bool
 }
 
 const (
@@ -179,6 +196,13 @@ type ListResult struct {
 	Issues  []ListIssue `json:"issues"`
 }
 
+type LogResult struct {
+	Text      string `json:"text"`
+	NextAfter int64  `json:"next_after"`
+	EOF       bool   `json:"eof"`
+	Truncated bool   `json:"truncated"`
+}
+
 type Target struct {
 	ID       string          `json:"id"`
 	Plugin   string          `json:"plugin"`
@@ -237,4 +261,7 @@ func (e *TestError) ErrorCode() string {
 	return e.Code
 }
 
-var ErrPluginNotFound = errors.New("plugin not registered")
+var (
+	ErrPluginNotFound  = errors.New("plugin not registered")
+	ErrRequestIDExists = errors.New("request id already exists")
+)

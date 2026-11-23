@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -94,6 +96,15 @@ func waitForService(t *testing.T, s *Service) {
 	}
 }
 
+func startRequest(h *harness, requestID string) testtarget.StartRequest {
+	return testtarget.StartRequest{
+		RequestID:      requestID,
+		TargetID:       "macos-electron",
+		ArtifactPath:   h.source,
+		ArtifactSHA256: h.sha,
+	}
+}
+
 func codeOf(t *testing.T, err error) string {
 	t.Helper()
 	var coded testtarget.CodedError
@@ -117,10 +128,11 @@ func passingPlugin() scriptPlugin {
 
 func TestStartSuccess(t *testing.T) {
 	h := newHarness(t, passingPlugin())
-	job, err := h.service.Start(context.Background(), "macos-electron", h.source, h.sha)
+	started, err := h.service.Start(context.Background(), startRequest(h, ""))
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
+	job := started.Job
 	if job.State != testtarget.StateRunning {
 		t.Fatalf("expected running on return, got %s", job.State)
 	}
@@ -152,27 +164,139 @@ func TestStartBusyRejectsSecond(t *testing.T) {
 		return testtarget.Result{Assertions: []testtarget.AssertionResult{{Name: "ok", Status: "passed"}}}, nil
 	}}
 	h := newHarness(t, plugin)
-	first, err := h.service.Start(context.Background(), "macos-electron", h.source, h.sha)
+	first, err := h.service.Start(context.Background(), startRequest(h, ""))
 	if err != nil {
 		t.Fatalf("first start: %v", err)
 	}
-	_, err = h.service.Start(context.Background(), "macos-electron", h.source, h.sha)
+	_, err = h.service.Start(context.Background(), startRequest(h, ""))
 	if err == nil || codeOf(t, err) != testtarget.ErrorTestBusy {
 		t.Fatalf("expected test_busy, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "active_job_id="+first.Job.JobID) {
+		t.Fatalf("busy error does not identify active job: %v", err)
 	}
 	close(block)
 	waitForService(t, h.service)
 	// 释放后应能再次启动。
-	if _, err := h.service.Start(context.Background(), "macos-electron", h.source, h.sha); err != nil {
+	if _, err := h.service.Start(context.Background(), startRequest(h, "")); err != nil {
 		t.Fatalf("restart after release: %v", err)
 	}
 	waitForService(t, h.service)
-	_ = first
+}
+
+func TestStartRequestIDReusesExistingJob(t *testing.T) {
+	block := make(chan struct{})
+	plugin := scriptPlugin{id: "macos-electron", run: func(_ context.Context, _ testtarget.Request) (testtarget.Result, error) {
+		<-block
+		return testtarget.Result{Assertions: []testtarget.AssertionResult{{Name: "ok", Status: "passed"}}}, nil
+	}}
+	h := newHarness(t, plugin)
+	request := startRequest(h, "pipeline-123:test")
+	first, err := h.service.Start(context.Background(), request)
+	if err != nil {
+		t.Fatalf("first start: %v", err)
+	}
+	request.TargetID = " macos-electron "
+	request.ArtifactPath = filepath.Join(filepath.Dir(h.source), ".", filepath.Base(h.source))
+	request.ArtifactSHA256 = strings.ToUpper(h.sha)
+	second, err := h.service.Start(context.Background(), request)
+	if err != nil {
+		t.Fatalf("idempotent start: %v", err)
+	}
+	if !second.Reused || second.Job.JobID != first.Job.JobID {
+		t.Fatalf("idempotent result = %+v, first = %+v", second, first)
+	}
+	close(block)
+	waitForService(t, h.service)
+
+	third, err := h.service.Start(context.Background(), request)
+	if err != nil {
+		t.Fatalf("terminal idempotent start: %v", err)
+	}
+	if !third.Reused || third.Job.JobID != first.Job.JobID || third.Job.State != testtarget.StateSucceeded {
+		t.Fatalf("terminal idempotent result = %+v", third)
+	}
+}
+
+func TestStartRequestIDConflict(t *testing.T) {
+	h := newHarness(t, passingPlugin())
+	request := startRequest(h, "pipeline-456:test")
+	if _, err := h.service.Start(context.Background(), request); err != nil {
+		t.Fatalf("first start: %v", err)
+	}
+	waitForService(t, h.service)
+	request.ArtifactPath = filepath.Join(filepath.Dir(h.source), "different.bin")
+	_, err := h.service.Start(context.Background(), request)
+	if err == nil || codeOf(t, err) != testtarget.ErrorIdempotencyConflict {
+		t.Fatalf("expected idempotency_conflict, got %v", err)
+	}
+}
+
+func TestConcurrentStartRequestIDCreatesOneJob(t *testing.T) {
+	block := make(chan struct{})
+	plugin := scriptPlugin{id: "macos-electron", run: func(_ context.Context, _ testtarget.Request) (testtarget.Result, error) {
+		<-block
+		return testtarget.Result{Assertions: []testtarget.AssertionResult{{Name: "ok", Status: "passed"}}}, nil
+	}}
+	h := newHarness(t, plugin)
+	request := startRequest(h, "pipeline-concurrent:test")
+	const callers = 8
+	results := make(chan testtarget.StartResult, callers)
+	errors := make(chan error, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			result, err := h.service.Start(context.Background(), request)
+			if err != nil {
+				errors <- err
+				return
+			}
+			results <- result
+		}()
+	}
+	wg.Wait()
+	close(block)
+	close(results)
+	close(errors)
+	for err := range errors {
+		t.Fatalf("concurrent start: %v", err)
+	}
+	jobID := ""
+	created := 0
+	for result := range results {
+		if jobID == "" {
+			jobID = result.Job.JobID
+		}
+		if result.Job.JobID != jobID {
+			t.Fatalf("concurrent request created multiple jobs: %q and %q", jobID, result.Job.JobID)
+		}
+		if !result.Reused {
+			created++
+		}
+	}
+	if created != 1 {
+		t.Fatalf("new results = %d, want 1", created)
+	}
+	waitForService(t, h.service)
+}
+
+func TestStartValidatesRequestID(t *testing.T) {
+	h := newHarness(t, passingPlugin())
+	for _, requestID := range []string{"bad/request", strings.Repeat("a", 129), ":bad", " pipeline:test "} {
+		request := startRequest(h, requestID)
+		if _, err := h.service.Start(context.Background(), request); err == nil || codeOf(t, err) != testtarget.ErrorInvalidArgument {
+			t.Fatalf("request_id %q: expected invalid_argument, got %v", requestID, err)
+		}
+	}
 }
 
 func TestStartUnknownTarget(t *testing.T) {
 	h := newHarness(t, passingPlugin())
-	_, err := h.service.Start(context.Background(), "ios", h.source, h.sha)
+	request := startRequest(h, "")
+	request.TargetID = "ios"
+	_, err := h.service.Start(context.Background(), request)
 	if err == nil || codeOf(t, err) != testtarget.ErrorInvalidTarget {
 		t.Fatalf("expected invalid_target, got %v", err)
 	}
@@ -180,12 +304,14 @@ func TestStartUnknownTarget(t *testing.T) {
 
 func TestStartChecksumMismatchDoesNotCreateJob(t *testing.T) {
 	h := newHarness(t, passingPlugin())
-	_, err := h.service.Start(context.Background(), "macos-electron", h.source, sha256Hex([]byte("other")))
+	request := startRequest(h, "")
+	request.ArtifactSHA256 = sha256Hex([]byte("other"))
+	_, err := h.service.Start(context.Background(), request)
 	if err == nil || codeOf(t, err) != testtarget.ErrorArtifactChecksumMismatch {
 		t.Fatalf("expected artifact_checksum_mismatch, got %v", err)
 	}
 	// 没有 job 被创建，仍能再次 Start。
-	if _, err := h.service.Start(context.Background(), "macos-electron", h.source, h.sha); err != nil {
+	if _, err := h.service.Start(context.Background(), startRequest(h, "")); err != nil {
 		t.Fatalf("expected slot free after rejected start, got %v", err)
 	}
 	waitForService(t, h.service)
@@ -199,10 +325,11 @@ func TestAssertionFailureBecomesFailed(t *testing.T) {
 		}}, nil
 	}}
 	h := newHarness(t, plugin)
-	job, err := h.service.Start(context.Background(), "macos-electron", h.source, h.sha)
+	started, err := h.service.Start(context.Background(), startRequest(h, ""))
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
+	job := started.Job
 	waitForService(t, h.service)
 	status, err := h.service.Status(context.Background(), job.JobID)
 	if err != nil {
@@ -226,10 +353,11 @@ func TestPluginExecutionErrorBecomesFailed(t *testing.T) {
 		return testtarget.Result{}, &testtarget.TestError{Code: testtarget.ErrorPrerequisiteMissing, Message: "node missing"}
 	}}
 	h := newHarness(t, plugin)
-	job, err := h.service.Start(context.Background(), "macos-electron", h.source, h.sha)
+	started, err := h.service.Start(context.Background(), startRequest(h, ""))
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
+	job := started.Job
 	waitForService(t, h.service)
 	status, err := h.service.Status(context.Background(), job.JobID)
 	if err != nil {
@@ -258,10 +386,11 @@ func TestReportNotReady(t *testing.T) {
 		return testtarget.Result{Assertions: []testtarget.AssertionResult{{Name: "ok", Status: "passed"}}}, nil
 	}}
 	h := newHarness(t, plugin)
-	job, err := h.service.Start(context.Background(), "macos-electron", h.source, h.sha)
+	started, err := h.service.Start(context.Background(), startRequest(h, ""))
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
+	job := started.Job
 	_, _, err = h.service.Report(context.Background(), job.JobID)
 	if err == nil || codeOf(t, err) != testtarget.ErrorReportNotReady {
 		t.Fatalf("expected report_not_ready, got %v", err)
